@@ -1,0 +1,557 @@
+/* DocScan - scanner de documents 100 % côté client (Canvas + jsPDF + JSZip + IndexedDB) */
+{
+'use strict';
+
+/* ---------- Utilitaires ---------- */
+const $ = (s) => document.querySelector(s);
+const P = {
+  cam: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/>',
+  rot: '<path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.8 1 6.5 2.6L21 8"/><path d="M21 3v5h-5"/>',
+  crop: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>',
+  up: '<path d="m18 15-6-6-6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4"/><path d="m15.4 6.5-6.8 4"/>',
+  dl: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+  file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  merge: '<path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>',
+  split: '<rect x="8" y="2" width="12" height="16" rx="2"/><path d="M4 6v14a2 2 0 0 0 2 2h10"/>',
+  zip: '<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  full: '<path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>'
+};
+const ic = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const fmtSize = (b) => b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} Ko` : `${(b / 1048576).toFixed(1).replace('.', ',')} Mo`;
+const fmtDate = (t) => { const d = new Date(t); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const cleanName = (s) => (s || '').trim().replace(/\.pdf$/i, '').replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '_').slice(0, 80) || `Scan_${today()}`;
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c; };
+const ctx2d = (c) => c.getContext('2d', { willReadFrequently: true });
+
+let toastT;
+function toast(msg) {
+  let t = $('.toast');
+  if (!t) { t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); document.body.appendChild(t); }
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 2800);
+}
+
+/* ---------- Etat ---------- */
+const MAX_SRC = 2400;   // résolution max conservée de la photo source
+const PREV = 900;       // aperçu des cartes
+const OUT = 2000;       // côté long des pages du PDF (≈ 240 dpi en A4)
+const FILTERS = [['original', 'Original'], ['bw', 'Document N&B'], ['color', 'Couleur améliorée']];
+let pages = [];
+let mode = 'merge';
+let viewTab = 'scan';
+
+/* ---------- Chargement des images ---------- */
+function loadImage(file) {
+  return new Promise((res, rej) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); res(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('image illisible')); };
+    img.src = url;
+  });
+}
+async function addFiles(list) {
+  const files = [...list].filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name));
+  if (!files.length) return;
+  let fails = 0;
+  for (const f of files) {
+    try {
+      const img = await loadImage(f);
+      const s = Math.min(1, MAX_SRC / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = mk(img.naturalWidth * s, img.naturalHeight * s);
+      const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(img, 0, 0, c.width, c.height);
+      const p = { id: uid(), src: c, rot: 0, quad: null, filter: 'bw', prev: '', busy: true };
+      pages.push(p); renderPages(); await refresh(p);
+    } catch (e) { fails++; }
+  }
+  if (fails) toast(`${fails} image(s) non lisible(s) (format HEIC ? Choisissez JPEG dans l'appareil photo).`);
+  else toast(files.length > 1 ? `${files.length} pages ajoutées` : 'Page ajoutée');
+}
+
+/* ---------- Traitement d'image ---------- */
+function rotated(src, rot, maxDim) {
+  const s = Math.min(1, maxDim / Math.max(src.width, src.height));
+  const w = src.width * s, h = src.height * s;
+  const c = rot % 2 ? mk(h, w) : mk(w, h);
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high';
+  g.translate(c.width / 2, c.height / 2); g.rotate(rot * Math.PI / 2); g.drawImage(src, -w / 2, -h / 2, w, h);
+  return c;
+}
+function solve(A, b) { // élimination de Gauss
+  const n = b.length;
+  for (let i = 0; i < n; i++) {
+    let m = i; for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[m][i])) m = r;
+    [A[i], A[m]] = [A[m], A[i]]; [b[i], b[m]] = [b[m], b[i]];
+    for (let r = i + 1; r < n; r++) { const f = A[r][i] / A[i][i]; for (let k = i; k < n; k++) A[r][k] -= f * A[i][k]; b[r] -= f * b[i]; }
+  }
+  const x = new Array(n);
+  for (let i = n - 1; i >= 0; i--) { let s = b[i]; for (let k = i + 1; k < n; k++) s -= A[i][k] * x[k]; x[i] = s / A[i][i]; }
+  return x;
+}
+function homography(dst, src) { // matrice qui envoie dst -> src
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = dst[i], [x, y] = src[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]); b.push(x);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y]); b.push(y);
+  }
+  return solve(A, b);
+}
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+function warp(c, quad, maxOut) {
+  const W = c.width, H = c.height;
+  const q = quad.map(([x, y]) => [x * W, y * H]);
+  let ow = Math.max(dist(q[0], q[1]), dist(q[3], q[2])), oh = Math.max(dist(q[0], q[3]), dist(q[1], q[2]));
+  const s = Math.min(1, maxOut / Math.max(ow, oh)); ow = Math.max(8, Math.round(ow * s)); oh = Math.max(8, Math.round(oh * s));
+  const h = homography([[0, 0], [ow, 0], [ow, oh], [0, oh]], q);
+  const sd = ctx2d(c).getImageData(0, 0, W, H).data;
+  const out = mk(ow, oh), og = ctx2d(out), od = og.createImageData(ow, oh), o = od.data;
+  for (let v = 0; v < oh; v++) {
+    for (let u = 0; u < ow; u++) {
+      const den = h[6] * u + h[7] * v + 1;
+      let x = (h[0] * u + h[1] * v + h[2]) / den, y = (h[3] * u + h[4] * v + h[5]) / den;
+      x = Math.min(W - 1.001, Math.max(0, x)); y = Math.min(H - 1.001, Math.max(0, y));
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
+      const i00 = (y0 * W + x0) * 4, i10 = i00 + 4, i01 = i00 + W * 4, i11 = i01 + 4;
+      const k = (v * ow + u) * 4;
+      for (let ch = 0; ch < 3; ch++) {
+        const top = sd[i00 + ch] + (sd[i10 + ch] - sd[i00 + ch]) * fx;
+        const bot = sd[i01 + ch] + (sd[i11 + ch] - sd[i01 + ch]) * fx;
+        o[k + ch] = top + (bot - top) * fy;
+      }
+      o[k + 3] = 255;
+    }
+  }
+  og.putImageData(od, 0, 0);
+  return out;
+}
+/* Estimation de l'éclairage du papier : max local puis flou, sur une grille réduite */
+function background(gray, w, h) {
+  const cell = Math.max(4, Math.round(Math.max(w, h) / 60));
+  const sw = Math.ceil(w / cell), sh = Math.ceil(h / cell);
+  let g = new Float32Array(sw * sh);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = ((y / cell) | 0) * sw + ((x / cell) | 0); const v = gray[y * w + x]; if (v > g[i]) g[i] = v; }
+  const pass = (src, fn) => { const d = new Float32Array(sw * sh); for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) { let acc = fn === 'max' ? 0 : 0, n = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= sw || yy >= sh) continue; const v = src[yy * sw + xx]; if (fn === 'max') { if (v > acc) acc = v; } else { acc += v; n++; } } d[y * sw + x] = fn === 'max' ? acc : acc / n; } return d; };
+  g = pass(g, 'max'); g = pass(g, 'avg'); g = pass(g, 'avg'); g = pass(g, 'avg');
+  const bg = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const gy = Math.min(sh - 1, Math.max(0, y / cell - 0.5)), y0 = gy | 0, y1 = Math.min(sh - 1, y0 + 1), fy = gy - y0;
+    for (let x = 0; x < w; x++) {
+      const gx = Math.min(sw - 1, Math.max(0, x / cell - 0.5)), x0 = gx | 0, x1 = Math.min(sw - 1, x0 + 1), fx = gx - x0;
+      const a = g[y0 * sw + x0] + (g[y0 * sw + x1] - g[y0 * sw + x0]) * fx;
+      const b = g[y1 * sw + x0] + (g[y1 * sw + x1] - g[y1 * sw + x0]) * fx;
+      bg[y * w + x] = Math.max(60, a + (b - a) * fy);
+    }
+  }
+  return bg;
+}
+function applyFilter(c, f) {
+  if (f === 'original') return c;
+  const w = c.width, h = c.height, g = ctx2d(c), id = g.getImageData(0, 0, w, h), d = id.data, n = w * h;
+  const gray = new Float32Array(n);
+  for (let i = 0; i < n; i++) gray[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  const bg = background(gray, w, h);
+  if (f === 'bw') {
+    // N&B façon scanner : normalisation de l'éclairage puis courbe très contrastée
+    for (let i = 0; i < n; i++) {
+      let t = (gray[i] / bg[i] - 0.58) / (0.88 - 0.58); t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const v = 255 * t * t * (3 - 2 * t);
+      d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
+    }
+  } else {
+    // Couleur améliorée : blanchit le papier, étire les niveaux, sature et accentue
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < n; i++) {
+      const k = Math.min(2.2, 242 / bg[i]);
+      d[i * 4] = Math.min(255, d[i * 4] * k); d[i * 4 + 1] = Math.min(255, d[i * 4 + 1] * k); d[i * 4 + 2] = Math.min(255, d[i * 4 + 2] * k);
+      hist[(0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) | 0]++;
+    }
+    let lo = 0, acc = 0; while (lo < 200 && (acc += hist[lo]) < n * 0.01) lo++;
+    const sc = 255 / Math.max(40, 250 - lo);
+    for (let i = 0; i < n; i++) {
+      let r = (d[i * 4] - lo) * sc, gg = (d[i * 4 + 1] - lo) * sc, b = (d[i * 4 + 2] - lo) * sc;
+      const l = 0.299 * r + 0.587 * gg + 0.114 * b;
+      d[i * 4] = l + (r - l) * 1.25; d[i * 4 + 1] = l + (gg - l) * 1.25; d[i * 4 + 2] = l + (b - l) * 1.25;
+    }
+    const src = new Uint8ClampedArray(d);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = (y * w + x) * 4;
+      for (let ch = 0; ch < 3; ch++) {
+        const m = (src[i + ch - 4] + src[i + ch + 4] + src[i + ch - w * 4] + src[i + ch + w * 4]) / 4;
+        d[i + ch] = src[i + ch] + 0.7 * (src[i + ch] - m);
+      }
+    }
+  }
+  g.putImageData(id, 0, 0);
+  return c;
+}
+function render(p, maxDim) {
+  let c = rotated(p.src, p.rot, p.quad ? Math.min(MAX_SRC, maxDim * 1.25) : maxDim);
+  if (p.quad) c = warp(c, p.quad, maxDim);
+  return applyFilter(c, p.filter);
+}
+async function refresh(p) {
+  p.busy = true; renderPages(); await tick();
+  const c = render(p, PREV);
+  p.prev = c.toDataURL('image/jpeg', 0.82); p.ratio = c.width / c.height; p.busy = false;
+  renderPages();
+}
+
+/* ---------- Liste des pages ---------- */
+function renderPages() {
+  const box = $('#pages');
+  $('#empty').hidden = pages.length > 0;
+  $('#dock').classList.toggle('has', pages.length > 0);
+  $('#cScan').hidden = !pages.length; $('#cScan').textContent = pages.length;
+  box.innerHTML = pages.map((p, i) => `
+    <article class="card pg" data-id="${p.id}">
+      <div class="thumb${p.busy ? ' busy' : ''}" data-a="view">${p.prev ? `<img src="${p.prev}" alt="Aperçu page ${i + 1}">` : ''}<span class="num">${i + 1}</span></div>
+      <div class="pgbody">
+        <div class="pghead"><b>Page ${i + 1}</b><small>${p.quad ? 'Recadrée' : 'Pleine photo'}${p.rot ? ` · ${p.rot * 90}°` : ''}</small></div>
+        <div class="chips" role="group" aria-label="Filtre">${FILTERS.map(([k, l]) => `<button class="chip" data-a="f" data-f="${k}" aria-pressed="${p.filter === k}">${l}</button>`).join('')}</div>
+        <div class="tools">
+          <button class="ib crop${p.quad ? ' on' : ''}" data-a="crop" aria-label="Recadrer">${ic('crop')}Recadrer</button>
+          <button class="ib" data-a="rot" aria-label="Pivoter de 90°" title="Pivoter">${ic('rot')}</button>
+          <button class="ib" data-a="up" aria-label="Monter" title="Monter" ${i === 0 ? 'disabled' : ''}>${ic('up')}</button>
+          <button class="ib" data-a="down" aria-label="Descendre" title="Descendre" ${i === pages.length - 1 ? 'disabled' : ''}>${ic('down')}</button>
+          <button class="ib del" data-a="del" aria-label="Supprimer la page" title="Supprimer">${ic('trash')}</button>
+        </div>
+      </div>
+    </article>`).join('');
+}
+$('#pages').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-a]'); if (!b) return;
+  const id = b.closest('[data-id]').dataset.id, i = pages.findIndex((p) => p.id === id), p = pages[i];
+  if (!p) return;
+  const a = b.dataset.a;
+  if (a === 'f') { if (p.filter !== b.dataset.f) { p.filter = b.dataset.f; refresh(p); } }
+  else if (a === 'rot') {
+    p.rot = (p.rot + 1) % 4;
+    if (p.quad) { const r = ([x, y]) => [1 - y, x]; const q = p.quad; p.quad = [r(q[3]), r(q[0]), r(q[1]), r(q[2])]; }
+    refresh(p);
+  }
+  else if (a === 'up' && i > 0) { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; renderPages(); }
+  else if (a === 'down' && i < pages.length - 1) { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; renderPages(); }
+  else if (a === 'del') { pages.splice(i, 1); renderPages(); toast('Page supprimée'); }
+  else if (a === 'crop') openCrop(p);
+  else if (a === 'view' && p.prev) openViewer(p.prev);
+});
+
+function openViewer(src) {
+  const v = document.createElement('div'); v.className = 'viewer';
+  v.innerHTML = `<button class="ib" aria-label="Fermer">${ic('x')}</button><img alt="Aperçu">`;
+  v.querySelector('img').src = src;
+  v.addEventListener('click', () => v.remove());
+  document.body.appendChild(v);
+}
+
+/* ---------- Recadrage 4 coins ---------- */
+function openCrop(p) {
+  const base = rotated(p.src, p.rot, 1400);
+  let q = (p.quad || [[0.04, 0.04], [0.96, 0.04], [0.96, 0.96], [0.04, 0.96]]).map((a) => a.slice());
+  const ed = document.createElement('div'); ed.className = 'editor';
+  ed.innerHTML = `
+    <div class="ehead"><div class="wrap"><b>Recadrer la page ${pages.indexOf(p) + 1}</b><button class="ib" data-a="x" aria-label="Annuler">${ic('x')}</button></div></div>
+    <div class="hint">Placez les 4 points sur les coins de la feuille. La page sera redressée.</div>
+    <div class="stage"><canvas></canvas><svg class="ov"><path fill="rgba(0,0,0,.55)" fill-rule="evenodd"/><polygon fill="none" stroke="#017E84" stroke-width="2.5"/></svg>${[0, 1, 2, 3].map((k) => `<div class="hd" data-k="${k}" role="slider" aria-label="Coin ${k + 1}"></div>`).join('')}<canvas class="loupe" hidden width="224" height="224"></canvas></div>
+    <div class="efoot"><div class="wrap">
+      <button class="btn btn-s" data-a="full">${ic('full')}Pleine page</button>
+      <button class="btn btn-s" data-a="none">${ic('reset')}Sans recadrage</button>
+      <button class="btn btn-p" data-a="ok">${ic('check')}Appliquer</button>
+    </div></div>`;
+  document.body.appendChild(ed);
+  const stage = ed.querySelector('.stage'), cv = ed.querySelector('.stage canvas:not(.loupe)'), mask = ed.querySelector('.ov path'), poly = ed.querySelector('.ov polygon');
+  const hds = [...ed.querySelectorAll('.hd')], loupe = ed.querySelector('.loupe'), lg = loupe.getContext('2d');
+  let R = { x: 0, y: 0, w: 1, h: 1 };
+  function layout() {
+    const W = stage.clientWidth, H = stage.clientHeight, s = Math.min(W / base.width, H / base.height);
+    R = { w: base.width * s, h: base.height * s }; R.x = (W - R.w) / 2; R.y = (H - R.h) / 2;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    cv.width = R.w * dpr; cv.height = R.h * dpr; cv.style.cssText = `left:${R.x}px;top:${R.y}px;width:${R.w}px;height:${R.h}px`;
+    cv.getContext('2d').drawImage(base, 0, 0, cv.width, cv.height);
+    draw();
+  }
+  const pt = (k) => [R.x + q[k][0] * R.w, R.y + q[k][1] * R.h];
+  function draw() {
+    const pts = [0, 1, 2, 3].map(pt), W = stage.clientWidth, H = stage.clientHeight;
+    const s = pts.map((a) => a.join(',')).join(' ');
+    poly.setAttribute('points', s);
+    mask.setAttribute('d', `M0 0H${W}V${H}H0Z M${pts.map((a) => a.join(' ')).join(' L')}Z`);
+    hds.forEach((h, k) => { h.style.left = pts[k][0] + 'px'; h.style.top = pts[k][1] + 'px'; });
+  }
+  function showLoupe(k) {
+    const [px, py] = pt(k), bx = q[k][0] * base.width, by = q[k][1] * base.height, z = 56;
+    lg.fillStyle = '#000'; lg.fillRect(0, 0, 224, 224);
+    lg.drawImage(base, bx - z / 2, by - z / 2, z, z, 0, 0, 224, 224);
+    lg.strokeStyle = '#017E84'; lg.lineWidth = 3; lg.beginPath(); lg.moveTo(112, 92); lg.lineTo(112, 132); lg.moveTo(92, 112); lg.lineTo(132, 112); lg.stroke();
+    loupe.hidden = false;
+    const left = px < stage.clientWidth / 2 ? px + 40 : px - 152;
+    loupe.style.left = Math.max(0, Math.min(stage.clientWidth - 112, left)) + 'px';
+    loupe.style.top = Math.max(0, Math.min(stage.clientHeight - 112, py - 140)) + 'px';
+  }
+  hds.forEach((h) => {
+    h.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); h.setPointerCapture(e.pointerId);
+      const k = +h.dataset.k, r = stage.getBoundingClientRect();
+      const mv = (ev) => {
+        q[k] = [Math.min(1, Math.max(0, (ev.clientX - r.left - R.x) / R.w)), Math.min(1, Math.max(0, (ev.clientY - r.top - R.y) / R.h))];
+        draw(); showLoupe(k);
+      };
+      mv(e);
+      const up = () => { loupe.hidden = true; h.removeEventListener('pointermove', mv); h.removeEventListener('pointerup', up); h.removeEventListener('pointercancel', up); };
+      h.addEventListener('pointermove', mv); h.addEventListener('pointerup', up); h.addEventListener('pointercancel', up);
+    });
+  });
+  const ro = new ResizeObserver(layout); ro.observe(stage);
+  const close = () => { ro.disconnect(); ed.remove(); };
+  ed.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
+    if (a === 'x') close();
+    else if (a === 'full') { q = [[0, 0], [1, 0], [1, 1], [0, 1]]; draw(); }
+    else if (a === 'none') { p.quad = null; close(); refresh(p); }
+    else if (a === 'ok') {
+      const full = q.every((c, i) => Math.abs(c[0] - [0, 1, 1, 0][i]) < 0.005 && Math.abs(c[1] - [0, 0, 1, 1][i]) < 0.005);
+      p.quad = full ? null : q; close(); refresh(p);
+    }
+  });
+}
+
+/* ---------- Sauvegarde / partage ---------- */
+let dlCap = null;
+if (window.claude && typeof window.claude.use === 'function') {
+  window.claude.use('downloads').then((d) => { dlCap = d; }).catch(() => {});
+}
+async function download(blob, name) {
+  if (dlCap) {
+    try { await dlCap.save({ filename: name, data: blob }); return true; }
+    catch (e) { if (e && e.code === 'declined') return false; toast("Téléchargement impossible ici"); return false; }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return true;
+}
+const canShareFiles = (files) => { try { return !!(navigator.canShare && navigator.canShare({ files })); } catch (e) { return false; } };
+async function share(items) { // items : [{blob,name}]
+  const files = items.map((f) => new File([f.blob], f.name, { type: 'application/pdf' }));
+  if (canShareFiles(files)) {
+    try { await navigator.share({ files, title: items.length === 1 ? items[0].name : `${items.length} documents PDF` }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  // Repli ordinateur : téléchargement classique
+  if (items.length > 1 && window.JSZip) { await download(await zipOf(items), items[0].name.replace(/_p\d+\.pdf$/, '') + '.zip'); }
+  else for (const f of items) await download(f.blob, f.name);
+  toast(items.length > 1 ? 'Partage indisponible : archive .zip téléchargée' : 'Partage indisponible : PDF téléchargé');
+}
+async function zipOf(items) {
+  const z = new JSZip(); items.forEach((f) => z.file(f.name, f.blob));
+  return z.generateAsync({ type: 'blob', compression: 'STORE' });
+}
+function openPdf(blob, name) {
+  const url = URL.createObjectURL(new File([blob], name, { type: 'application/pdf' }));
+  const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/* ---------- IndexedDB ---------- */
+let dbp = null;
+function db() {
+  if (!dbp) dbp = new Promise((res, rej) => {
+    try {
+      const r = indexedDB.open('docscan', 1);
+      r.onupgradeneeded = () => { const s = r.result.createObjectStore('docs', { keyPath: 'id' }); s.createIndex('created', 'created'); };
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    } catch (e) { rej(e); }
+  });
+  return dbp;
+}
+async function tx(mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => { const t = d.transaction('docs', mode); const out = fn(t.objectStore('docs')); t.oncomplete = () => res(out && out.result !== undefined ? out.result : out); t.onerror = () => rej(t.error); });
+}
+const dbPut = (doc) => tx('readwrite', (s) => s.put(doc));
+const dbAll = () => tx('readonly', (s) => s.getAll());
+const dbDel = (id) => tx('readwrite', (s) => s.delete(id));
+const dbGet = (id) => tx('readonly', (s) => s.get(id));
+
+/* ---------- Génération PDF ---------- */
+function busyOverlay(title) {
+  const o = document.createElement('div'); o.className = 'busyall';
+  o.innerHTML = `<div class="card"><b></b><div class="sub" style="color:var(--mut);font-size:13px;margin-top:4px"></div><div class="bar"><i></i></div></div>`;
+  o.querySelector('b').textContent = title; document.body.appendChild(o);
+  return { set(i, n) { o.querySelector('.sub').textContent = `Page ${i} sur ${n}`; o.querySelector('i').style.width = `${Math.round(i / n * 100)}%`; }, close() { o.remove(); } };
+}
+function addPage(doc, c, first) {
+  const land = c.width > c.height, fw = land ? 297 : 210, fh = land ? 210 : 297;
+  if (!first) doc.addPage('a4', land ? 'l' : 'p');
+  const s = Math.min(fw / c.width, fh / c.height), w = c.width * s, h = c.height * s;
+  doc.addImage(c.toDataURL('image/jpeg', 0.85), 'JPEG', (fw - w) / 2, (fh - h) / 2, w, h, undefined, 'FAST');
+}
+const newDoc = (c) => new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: c.width > c.height ? 'l' : 'p', compress: true });
+function thumbOf(c) { const s = 160 / Math.max(c.width, c.height), t = mk(c.width * s, c.height * s); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); return t.toDataURL('image/jpeg', 0.7); }
+
+async function generate() {
+  if (!window.jspdf) { toast('Librairie PDF non chargée. Rechargez la page.'); return; }
+  const base = cleanName($('#fname').value), n = pages.length, ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
+  const out = [];
+  try {
+    if (mode === 'merge') {
+      let doc = null, thumb = '';
+      for (let i = 0; i < n; i++) {
+        ov.set(i + 1, n); await tick();
+        const c = render(pages[i], OUT);
+        if (!doc) { doc = newDoc(c); thumb = thumbOf(c); }
+        addPage(doc, c, i === 0);
+      }
+      out.push({ name: `${base}.pdf`, blob: doc.output('blob'), pages: n, thumb });
+    } else {
+      for (let i = 0; i < n; i++) {
+        ov.set(i + 1, n); await tick();
+        const c = render(pages[i], OUT), doc = newDoc(c); addPage(doc, c, true);
+        out.push({ name: `${base}_p${pad(i + 1)}.pdf`, blob: doc.output('blob'), pages: 1, thumb: thumbOf(c) });
+      }
+    }
+  } catch (e) { ov.close(); toast('Erreur pendant la création du PDF'); console.error(e); return; }
+  ov.close();
+  const group = out.length > 1 ? uid() : null, now = Date.now();
+  let saved = 0;
+  for (const [k, f] of out.entries()) {
+    try { await dbPut({ id: uid(), name: f.name, blob: f.blob, size: f.blob.size, pages: f.pages, thumb: f.thumb, created: now - k, group, groupName: group ? `${base} (${out.length} fichiers)` : null }); saved++; } catch (e) { /* stockage indisponible */ }
+  }
+  loadHist();
+  showResult(out, base, saved === out.length);
+}
+
+/* ---------- Feuilles (bottom sheets) ---------- */
+function sheet(html) {
+  const s = document.createElement('div'); s.className = 'scrim';
+  s.innerHTML = `<div class="sheet" role="dialog" aria-modal="true"><div class="grab"></div>${html}</div>`;
+  s.addEventListener('click', (e) => { if (e.target === s) s.remove(); });
+  document.body.appendChild(s);
+  return s;
+}
+function openGen() {
+  if (!pages.length) return;
+  if (pages.some((p) => p.busy)) { toast('Traitement en cours, patientez une seconde'); return; }
+  const n = pages.length;
+  const s = sheet(`
+    <h3>Générer le PDF</h3>
+    <p class="sub">${n} page${n > 1 ? 's' : ''} · ${esc(cleanName($('#fname').value))}</p>
+    <button class="opt" role="radio" data-m="merge" aria-checked="${mode === 'merge'}"><span class="oi">${ic('merge')}</span><span><b>Tout fusionner en 1 PDF</b><small>Un seul document de ${n} page${n > 1 ? 's' : ''}</small></span><span class="rd"></span></button>
+    <button class="opt" role="radio" data-m="split" aria-checked="${mode === 'split'}"><span class="oi">${ic('split')}</span><span><b>Un PDF par page</b><small>${n} fichier${n > 1 ? 's' : ''} séparé${n > 1 ? 's' : ''}, à partager ou en archive .zip</small></span><span class="rd"></span></button>
+    <div class="row2"><button class="btn btn-s" data-a="cancel">Annuler</button><button class="btn btn-p" data-a="go">${ic('file')}Générer</button></div>`);
+  s.addEventListener('click', (e) => {
+    const o = e.target.closest('.opt');
+    if (o) { mode = o.dataset.m; s.querySelectorAll('.opt').forEach((x) => x.setAttribute('aria-checked', x === o)); return; }
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (a === 'cancel') s.remove();
+    if (a === 'go') { s.remove(); generate(); }
+  });
+}
+function showResult(files, base, saved) {
+  const multi = files.length > 1, total = files.reduce((a, f) => a + f.blob.size, 0);
+  const s = sheet(`
+    <p class="okline">${ic('check')}${multi ? `${files.length} PDF créés` : 'PDF créé'}</p>
+    <p class="sub">${fmtSize(total)} · ${saved ? 'enregistré dans l\'Historique' : 'non enregistré (stockage indisponible)'}</p>
+    <div class="flist">${files.map((f, i) => `<div class="fitem"><span style="color:var(--v)">${ic('file')}</span><span><span class="nm">${esc(f.name)}</span><br><span class="sz">${fmtSize(f.blob.size)}</span></span><button class="ib" data-a="one" data-i="${i}" aria-label="Partager ${esc(f.name)}">${ic('share')}</button></div>`).join('')}</div>
+    <button class="btn btn-p full" data-a="all">${ic('share')}${multi ? 'Partager les ' + files.length + ' PDF' : 'Partager'}</button>
+    <div class="row2">
+      ${multi ? `<button class="btn btn-s" data-a="zip">${ic('zip')}Télécharger .zip</button>` : `<button class="btn btn-s" data-a="dl">${ic('dl')}Télécharger</button>`}
+      <button class="btn btn-s" data-a="new">Nouveau scan</button>
+    </div>`);
+  s.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-a]'); if (!b) return;
+    const a = b.dataset.a;
+    if (a === 'one') share([files[+b.dataset.i]]);
+    else if (a === 'all') share(files);
+    else if (a === 'dl') download(files[0].blob, files[0].name);
+    else if (a === 'zip') download(await zipOf(files), `${base}.zip`);
+    else if (a === 'new') { pages = []; renderPages(); $('#fname').value = `Scan_${today()}`; s.remove(); window.scrollTo(0, 0); }
+  });
+}
+
+/* ---------- Historique ---------- */
+let hist = [];
+async function loadHist() {
+  try { hist = (await dbAll()).sort((a, b) => b.created - a.created); }
+  catch (e) { hist = []; $('#hInfo').textContent = 'Stockage local indisponible dans ce navigateur'; }
+  $('#cHist').hidden = !hist.length; $('#cHist').textContent = hist.length;
+  renderHist();
+  try { if (navigator.storage?.estimate) { const { usage } = await navigator.storage.estimate(); $('#hQuota').textContent = `${fmtSize(usage || 0)} utilisés`; } } catch (e) {}
+}
+function renderHist() {
+  const box = $('#hlist');
+  if (!hist.length) {
+    box.innerHTML = `<div class="card empty"><h2>Historique vide</h2><p>Chaque PDF généré est enregistré ici automatiquement, consultable même sans connexion.</p></div>`;
+    return;
+  }
+  box.innerHTML = hist.map((d) => `
+    <article class="card hitem" data-id="${esc(d.id)}">
+      <div class="hthumb" style="background-image:url('${d.thumb && d.thumb.startsWith('data:image/') ? d.thumb : ''}')"></div>
+      <div>
+        <div class="hname">${esc(d.name)}</div>
+        <div class="hsub"><span>${d.pages} page${d.pages > 1 ? 's' : ''}</span><span>·</span><span>${fmtSize(d.size)}</span><span>·</span><span>${fmtDate(d.created)}</span>${d.group ? '<span class="badge">Lot séparé</span>' : ''}</div>
+        <div class="hact">
+          <button class="btn btn-s" data-a="open">${ic('eye')}Ouvrir</button>
+          <button class="btn btn-t" data-a="share">${ic('share')}Partager</button>
+          <button class="btn btn-d" data-a="del" aria-label="Supprimer">${ic('trash')}</button>
+        </div>
+      </div>
+    </article>`).join('');
+}
+$('#hlist').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-a]'); if (!b) return;
+  const id = b.closest('[data-id]').dataset.id, d = hist.find((x) => x.id === id); if (!d) return;
+  const a = b.dataset.a;
+  if (a === 'open') { if (dlCap) download(d.blob, d.name); else openPdf(d.blob, d.name); }
+  else if (a === 'share') share([{ blob: d.blob, name: d.name }]);
+  else if (a === 'del') {
+    if (!b.classList.contains('armed')) { b.classList.add('armed'); b.innerHTML = `${ic('trash')}Confirmer`; setTimeout(() => { if (b.isConnected) { b.classList.remove('armed'); b.innerHTML = ic('trash'); } }, 3500); return; }
+    try { await dbDel(id); toast('Document supprimé'); } catch (err) { toast('Suppression impossible'); }
+    loadHist();
+  }
+});
+
+/* ---------- Navigation & initialisation ---------- */
+function setTab(t) {
+  viewTab = t;
+  $('#tScan').setAttribute('aria-selected', t === 'scan'); $('#tHist').setAttribute('aria-selected', t === 'hist');
+  $('#vScan').hidden = t !== 'scan'; $('#vHist').hidden = t !== 'hist'; $('#dock').hidden = t !== 'scan';
+  if (t === 'hist') loadHist();
+  window.scrollTo(0, 0);
+}
+$('#tScan').onclick = () => setTab('scan');
+$('#tHist').onclick = () => setTab('hist');
+$('#bCam').onclick = () => $('#inCam').click();
+$('#bImp').onclick = () => $('#inImp').click();
+$('#bGen').onclick = openGen;
+$('#inCam').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+$('#inImp').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+$('#fname').value = `Scan_${today()}`;
+$('#fname').addEventListener('blur', (e) => { e.target.value = cleanName(e.target.value); });
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer?.files?.length) { setTab('scan'); addFiles(e.dataTransfer.files); } });
+window.addEventListener('beforeunload', (e) => { if (pages.length) { e.preventDefault(); e.returnValue = ''; } });
+const net = () => { $('#net').textContent = navigator.onLine ? 'En ligne' : 'Hors ligne'; };
+window.addEventListener('online', net); window.addEventListener('offline', net); net();
+
+renderPages();
+loadHist();
+try { navigator.storage?.persist?.(); } catch (e) {}
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+}
+window.__docscan = { pages: () => pages, addFiles };
+}
