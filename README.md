@@ -1,6 +1,6 @@
 # DocScan : scanner de documents (PWA, sans serveur)
 
-Tout se passe dans le téléphone : photo, détection automatique des bords (recadrage corrigeable),
+Tout se passe dans le téléphone : caméra intégrée en rafale (contour en direct, bouton + photo Auto), détection automatique des bords (recadrage corrigeable), couleur allégée par défaut,
 recadrage 4 coins, filtres, qualité réglable (Légère / Standard par défaut / Haute), PDF (jsPDF), ZIP (JSZip),
 historique (IndexedDB). Aucune donnée n'est envoyée à un serveur.
 

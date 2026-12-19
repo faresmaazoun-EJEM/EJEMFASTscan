@@ -105,6 +105,45 @@ main{padding-top:16px;padding-bottom:calc(120px + env(safe-area-inset-bottom,0px
 .dock.has #bGen{display:inline-flex}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 
+/* Grille des pages */
+.pages{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media (min-width:640px){.pages{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.ghead{color:var(--mut);font-size:13px;margin:0 2px 10px}
+.tile{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);box-shadow:var(--sh);text-align:left}
+.tile .thumb{cursor:pointer}
+.tile:focus-visible{outline:2px solid var(--t);outline-offset:2px}
+.tcap{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bigscan{margin-top:18px;min-height:56px;padding:12px 28px;font-size:17px;font-weight:600}
+.pprev{position:relative;background:#F3F4F6;border:1px solid var(--line);border-radius:6px;height:38vh;display:grid;place-items:center;overflow:hidden;margin-bottom:12px;cursor:zoom-in}
+.pprev img{max-width:100%;max-height:calc(38vh - 2px);object-fit:contain}
+.ptools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0 4px}
+.gname{margin-bottom:12px}
+
+/* Caméra intégrée */
+.cam{position:fixed;inset:0;z-index:55;background:#000;display:flex;flex-direction:column;color:#fff}
+.ctop{display:flex;align-items:center;gap:10px;padding:calc(8px + env(safe-area-inset-top,0px)) 12px 8px}
+.cb{width:44px;height:44px;border-radius:50%;border:0;background:rgba(255,255,255,.14);color:#fff;display:grid;place-items:center}
+.cb[aria-pressed=true]{background:#FACC15;color:#111}
+.cstat{flex:1;text-align:center;font-size:14px;font-weight:500}
+.cauto{border:1px solid rgba(255,255,255,.5);background:none;color:#fff;border-radius:999px;padding:8px 14px;font-weight:600;font-size:13px;min-height:40px}
+.cauto[aria-pressed=true]{background:var(--t);border-color:var(--t)}
+.cview{flex:1;position:relative;overflow:hidden}
+.cview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.cov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.cov polygon{fill:#017E84;fill-opacity:.1;stroke:#2DD4BF;stroke-width:3;stroke-linejoin:round}
+.cov polygon.full{stroke:#fff}
+.cflash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none}
+.cflash.go{animation:fl .35s ease-out}
+@keyframes fl{0%{opacity:.85}100%{opacity:0}}
+.cbar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:14px 20px calc(18px + env(safe-area-inset-bottom,0px))}
+.cside{justify-self:start;width:52px;height:52px;border-radius:12px;border:0;background:rgba(255,255,255,.14);color:#fff;display:grid;place-items:center}
+.shutter{width:76px;height:76px;border-radius:50%;border:4px solid #fff;background:none;padding:4px}
+.shutter i{display:block;width:100%;height:100%;border-radius:50%;background:#fff;transition:transform .1s}
+.shutter:active i{transform:scale(.88)}
+.cdone{justify-self:end;display:flex;align-items:center;gap:8px;border:0;background:rgba(255,255,255,.14);color:#fff;border-radius:12px;padding:6px 12px 6px 6px;min-height:52px;font-weight:600;position:relative}
+.cthumb{width:34px;height:44px;border-radius:4px;background:#333 center/cover no-repeat;border:1px solid rgba(255,255,255,.5)}
+.ccount{position:absolute;top:-6px;left:28px;background:var(--t);color:#fff;border-radius:999px;font-size:11px;padding:1px 6px}
+
 /* Historique */
 .hmeta{display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--mut);font-size:13px;margin-bottom:12px;flex-wrap:wrap}
 .hitem{display:grid;grid-template-columns:64px minmax(0,1fr);gap:12px;padding:12px;align-items:start}
@@ -191,10 +230,6 @@ main{padding-top:16px;padding-bottom:calc(120px + env(safe-area-inset-bottom,0px
 
 <main class="wrap">
   <section id="vScan">
-    <div class="card field">
-      <label for="fname">Nom du fichier</label>
-      <div class="inrow"><input id="fname" autocomplete="off" spellcheck="false"><span>.pdf</span></div>
-    </div>
     <div class="empty card" id="empty">
       <div class="art" aria-hidden="true">
         <svg viewBox="0 0 128 150" width="128" height="150">
@@ -205,9 +240,11 @@ main{padding-top:16px;padding-bottom:calc(120px + env(safe-area-inset-bottom,0px
           <g fill="none" stroke="#714B67" stroke-width="4" stroke-linecap="round"><path d="M6 34V24h10M100 24h10v10M110 128v10h-10M16 138H6v-10"/></g>
         </svg>
       </div>
-      <h2>Aucune page pour l'instant</h2>
-      <p>Photographiez un document ou importez des photos depuis la galerie. Vous pourrez ensuite recadrer, filtrer et générer le PDF.</p>
+      <h2>Scannez vos documents</h2>
+      <p>Photographiez les pages à la suite : chaque feuille est détectée, recadrée et passée en couleur allégée automatiquement.</p>
+      <button class="btn btn-p bigscan" id="bScan"><svg class="i" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></svg>Scanner</button>
     </div>
+    <div class="ghead" id="ghead" hidden><span id="ginfo"></span></div>
     <div class="pages" id="pages"></div>
   </section>
 
@@ -219,9 +256,9 @@ main{padding-top:16px;padding-bottom:calc(120px + env(safe-area-inset-bottom,0px
 
 <div class="dock" id="dock">
   <div class="wrap">
-    <button class="btn btn-p cap" id="bCam" aria-label="Prendre une photo"><svg class="i" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></svg><span>Prendre une photo</span></button>
-    <button class="btn btn-s cap" id="bImp" aria-label="Importer des photos"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg><span>Importer des photos</span></button>
-    <button class="btn btn-p" id="bGen"><svg class="i" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 15h6"/></svg>Générer le PDF</button>
+    <button class="btn btn-p cap" id="bCam" aria-label="Scanner"><svg class="i" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></svg><span>Scanner</span></button>
+    <button class="btn btn-s cap" id="bImp" aria-label="Importer des photos"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg><span>Importer</span></button>
+    <button class="btn btn-p" id="bGen"><svg class="i" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 15h6"/></svg>Créer le PDF</button>
   </div>
   <input type="file" id="inCam" accept="image/*" capture="environment" class="vh" tabindex="-1">
   <input type="file" id="inImp" accept="image/*" multiple class="vh" tabindex="-1">

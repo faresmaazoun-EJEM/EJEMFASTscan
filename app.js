@@ -21,7 +21,12 @@ const P = {
   zip: '<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
-  full: '<path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>'
+  full: '<path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>',
+  bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
+  img: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  left: '<path d="m15 18-6-6 6-6"/>',
+  right: '<path d="m9 18 6-6-6-6"/>',
+  pal: '<circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2a10 10 0 0 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.3A5.7 5.7 0 0 0 22 9.6C22 5.4 17.5 2 12 2z"/>'
 };
 const ic = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -55,7 +60,10 @@ const QUALITY = {
 let quality = 'std';
 try { const v = localStorage.getItem('docscan.quality'); if (QUALITY[v]) quality = v; } catch (e) {}
 const setQuality = (v) => { if (!QUALITY[v]) return; quality = v; try { localStorage.setItem('docscan.quality', v); } catch (e) {} };
-const FILTERS = [['original', 'Original'], ['bw', 'Document N&B'], ['color', 'Couleur améliorée']];
+const FILTERS = [['color', 'Couleur'], ['bw', 'Noir & blanc'], ['original', 'Original']];
+const DEF_FILTER = 'color'; // couleur allégée par défaut (choix de Fares)
+const stamp = () => { const d = new Date(); return `Scan_${today()}_${pad(d.getHours())}${pad(d.getMinutes())}`; };
+let docName = stamp();
 let pages = [];
 let mode = 'merge';
 let viewTab = 'scan';
@@ -70,6 +78,15 @@ function loadImage(file) {
     img.src = url;
   });
 }
+/* Ajoute une page à partir d'un canevas source ; hint = coins vus en direct par la caméra */
+async function addCanvas(c, hint) {
+  if (!pages.length) docName = stamp();
+  const p = { id: uid(), src: c, rot: 0, quad: null, auto: false, filter: DEF_FILTER, prev: '', busy: true };
+  pages.push(p); renderPages(); await tick();
+  if (!autoCrop(p) && hint) { p.quad = hint; p.auto = true; }
+  await refresh(p);
+  return p;
+}
 async function addFiles(list) {
   const files = [...list].filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name));
   if (!files.length) return;
@@ -80,10 +97,7 @@ async function addFiles(list) {
       const s = Math.min(1, MAX_SRC / Math.max(img.naturalWidth, img.naturalHeight));
       const c = mk(img.naturalWidth * s, img.naturalHeight * s);
       const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(img, 0, 0, c.width, c.height);
-      const p = { id: uid(), src: c, rot: 0, quad: null, auto: false, filter: 'bw', prev: '', busy: true };
-      pages.push(p); renderPages(); await tick();
-      if (autoCrop(p)) found++;
-      await refresh(p);
+      if ((await addCanvas(c)).auto) found++;
     } catch (e) { fails++; }
   }
   if (fails) toast(`${fails} image(s) non lisible(s) (format HEIC ? Choisissez JPEG dans l'appareil photo).`);
@@ -306,8 +320,8 @@ function quadFromMask(m, w, h, hullMax = 1.08) {
   }
   return { q: oq, score: Math.min(1, fill / qa) - Math.max(0, ha / qa - 1) };
 }
-function detectQuad(c) {
-  const s = Math.min(1, DET / Math.max(c.width, c.height));
+function detectQuad(c, size = DET) {
+  const s = Math.min(1, size / Math.max(c.width, c.height));
   const sm = mk(c.width * s, c.height * s), g = ctx2d(sm);
   g.imageSmoothingQuality = 'high'; g.drawImage(c, 0, 0, sm.width, sm.height);
   const w = sm.width, h = sm.height, n = w * h, d = g.getImageData(0, 0, w, h).data;
@@ -390,39 +404,66 @@ function renderPages() {
   $('#empty').hidden = pages.length > 0;
   $('#dock').classList.toggle('has', pages.length > 0);
   $('#cScan').hidden = !pages.length; $('#cScan').textContent = pages.length;
+  $('#ghead').hidden = !pages.length;
+  $('#ginfo').textContent = `${pages.length} page${pages.length > 1 ? 's' : ''} · touchez une page pour la retoucher`;
+  const fl = Object.fromEntries(FILTERS);
   box.innerHTML = pages.map((p, i) => `
-    <article class="card pg" data-id="${p.id}">
-      <div class="thumb${p.busy ? ' busy' : ''}" data-a="view">${p.prev ? `<img src="${p.prev}" alt="Aperçu page ${i + 1}">` : ''}<span class="num">${i + 1}</span></div>
-      <div class="pgbody">
-        <div class="pghead"><b>Page ${i + 1}</b><small>${p.quad ? (p.auto ? 'Recadrée auto' : 'Recadrée') : 'Pleine photo'}${p.rot ? ` · ${p.rot * 90}°` : ''}</small></div>
-        <div class="chips" role="group" aria-label="Filtre">${FILTERS.map(([k, l]) => `<button class="chip" data-a="f" data-f="${k}" aria-pressed="${p.filter === k}">${l}</button>`).join('')}</div>
-        <div class="tools">
-          <button class="ib crop${p.quad ? ' on' : ''}" data-a="crop" aria-label="Recadrer">${ic('crop')}Recadrer</button>
-          <button class="ib" data-a="rot" aria-label="Pivoter de 90°" title="Pivoter">${ic('rot')}</button>
-          <button class="ib" data-a="up" aria-label="Monter" title="Monter" ${i === 0 ? 'disabled' : ''}>${ic('up')}</button>
-          <button class="ib" data-a="down" aria-label="Descendre" title="Descendre" ${i === pages.length - 1 ? 'disabled' : ''}>${ic('down')}</button>
-          <button class="ib del" data-a="del" aria-label="Supprimer la page" title="Supprimer">${ic('trash')}</button>
-        </div>
-      </div>
-    </article>`).join('');
+    <button class="tile" data-id="${p.id}" aria-label="Page ${i + 1}">
+      <span class="thumb${p.busy ? ' busy' : ''}">${p.prev ? `<img src="${p.prev}" alt="">` : ''}<span class="num">${i + 1}</span></span>
+      <span class="tcap">${p.quad ? (p.auto ? 'Recadrée auto' : 'Recadrée') : 'Photo entière'} · ${fl[p.filter]}</span>
+    </button>`).join('');
+  if (pageSheet) pageSheet.update();
 }
 $('#pages').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-a]'); if (!b) return;
-  const id = b.closest('[data-id]').dataset.id, i = pages.findIndex((p) => p.id === id), p = pages[i];
-  if (!p) return;
-  const a = b.dataset.a;
-  if (a === 'f') { if (p.filter !== b.dataset.f) { p.filter = b.dataset.f; refresh(p); } }
-  else if (a === 'rot') {
-    p.rot = (p.rot + 1) % 4;
-    if (p.quad) { const r = ([x, y]) => [1 - y, x]; const q = p.quad; p.quad = [r(q[3]), r(q[0]), r(q[1]), r(q[2])]; }
-    refresh(p);
-  }
-  else if (a === 'up' && i > 0) { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; renderPages(); }
-  else if (a === 'down' && i < pages.length - 1) { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; renderPages(); }
-  else if (a === 'del') { pages.splice(i, 1); renderPages(); toast('Page supprimée'); }
-  else if (a === 'crop') openCrop(p);
-  else if (a === 'view' && p.prev) openViewer(p.prev);
+  const t = e.target.closest('.tile'); if (!t) return;
+  const p = pages.find((x) => x.id === t.dataset.id); if (p) openPage(p);
 });
+
+/* Feuille de retouche d'une page : filtre, recadrage, rotation, ordre, suppression */
+let pageSheet = null;
+function openPage(p) {
+  const s = sheet('<div class="pbox"></div>');
+  const box = s.querySelector('.pbox');
+  const update = () => {
+    const i = pages.indexOf(p);
+    if (i < 0) { close(); return; }
+    box.innerHTML = `
+      <h3>Page ${i + 1} sur ${pages.length}</h3>
+      <p class="sub">${p.quad ? (p.auto ? 'Recadrée automatiquement' : 'Recadrée à la main') : 'Photo entière (bords non trouvés)'}</p>
+      <div class="pprev${p.busy ? ' busy' : ''}" data-a="view">${p.prev ? `<img src="${p.prev}" alt="Aperçu page ${i + 1}">` : ''}</div>
+      <div class="chips" role="group" aria-label="Filtre">${FILTERS.map(([k, l]) => `<button class="chip" data-a="f" data-f="${k}" aria-pressed="${p.filter === k}">${l}</button>`).join('')}</div>
+      <div class="ptools">
+        <button class="btn btn-s" data-a="crop">${ic('crop')}Recadrer</button>
+        <button class="btn btn-s" data-a="rot">${ic('rot')}Pivoter</button>
+        <button class="btn btn-s" data-a="up" ${i === 0 ? 'disabled' : ''} aria-label="Déplacer avant">${ic('left')}Avant</button>
+        <button class="btn btn-s" data-a="down" ${i === pages.length - 1 ? 'disabled' : ''} aria-label="Déplacer après">Après${ic('right')}</button>
+      </div>
+      <div class="row2"><button class="btn btn-d" data-a="del">${ic('trash')}Supprimer</button><button class="btn btn-p" data-a="ok">${ic('check')}OK</button></div>`;
+  };
+  const close = () => { s.remove(); if (pageSheet && pageSheet.s === s) pageSheet = null; };
+  pageSheet = { s, update };
+  new MutationObserver(() => { if (!s.isConnected && pageSheet && pageSheet.s === s) pageSheet = null; }).observe(document.body, { childList: true });
+  update();
+  box.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-a]'); if (!b || b.disabled) return;
+    const a = b.dataset.a, i = pages.indexOf(p);
+    if (a === 'f') { if (p.filter !== b.dataset.f) { p.filter = b.dataset.f; refresh(p); } }
+    else if (a === 'rot') {
+      p.rot = (p.rot + 1) % 4;
+      if (p.quad) { const r = ([x, y]) => [1 - y, x]; const q = p.quad; p.quad = [r(q[3]), r(q[0]), r(q[1]), r(q[2])]; }
+      refresh(p);
+    }
+    else if (a === 'up' && i > 0) { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; renderPages(); }
+    else if (a === 'down' && i < pages.length - 1) { [pages[i + 1], pages[i]] = [pages[i], pages[i + 1]]; renderPages(); }
+    else if (a === 'del') {
+      if (!b.classList.contains('armed')) { b.classList.add('armed'); b.innerHTML = `${ic('trash')}Confirmer`; return; }
+      pages.splice(i, 1); close(); renderPages(); toast('Page supprimée');
+    }
+    else if (a === 'crop') { close(); openCrop(p); }
+    else if (a === 'view' && p.prev) openViewer(p.prev);
+    else if (a === 'ok') close();
+  });
+}
 
 function openViewer(src) {
   const v = document.createElement('div'); v.className = 'viewer';
@@ -546,6 +587,131 @@ function openPdf(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+/* ---------- Caméra intégrée façon CamScanner : contour en direct, bouton + Auto, rafale ---------- */
+let autoOn = true;
+try { autoOn = localStorage.getItem('docscan.auto') !== '0'; } catch (e) {}
+let chain = Promise.resolve();
+const enqueue = (fn) => (chain = chain.then(fn).catch((e) => console.error(e)));
+const LIVE = 300;        // taille de l'image analysée en direct
+const STABLE_MS = 1000;  // feuille immobile pendant 1 s -> photo auto
+const TOL = 0.025;       // mouvement toléré des coins (fraction de l'image)
+const qdiff = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1])));
+
+async function openCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('#inCam').click(); return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+  } catch (e) {
+    toast(e && e.name === 'NotAllowedError' ? 'Caméra refusée : autorisez-la dans les réglages. Appareil photo du téléphone ouvert.' : 'Caméra indisponible : appareil photo du téléphone ouvert.');
+    $('#inCam').click(); return;
+  }
+  const track = stream.getVideoTracks()[0];
+  const cam = document.createElement('div'); cam.className = 'cam'; cam.setAttribute('role', 'dialog'); cam.setAttribute('aria-label', 'Caméra');
+  cam.innerHTML = `
+    <div class="ctop">
+      <button class="cb" data-a="close" aria-label="Fermer la caméra">${ic('x')}</button>
+      <span class="cstat" aria-live="polite">Cadrez la feuille</span>
+      <button class="cb" data-a="torch" aria-label="Flash" aria-pressed="false" hidden>${ic('bolt')}</button>
+      <button class="cauto" data-a="auto" aria-pressed="${autoOn}">Auto</button>
+    </div>
+    <div class="cview"><video playsinline muted autoplay></video><svg class="cov"><polygon/></svg><div class="cflash"></div></div>
+    <div class="cbar">
+      <button class="cside" data-a="imp" aria-label="Importer depuis la galerie">${ic('img')}</button>
+      <button class="shutter" data-a="shot" aria-label="Prendre la photo"><i></i></button>
+      <button class="cdone" data-a="done"><span class="cthumb"></span><span class="cdl">Terminé</span><span class="ccount" hidden>0</span></button>
+    </div>`;
+  document.body.appendChild(cam);
+  document.body.style.overflow = 'hidden';
+  const video = cam.querySelector('video'), poly = cam.querySelector('polygon'), view = cam.querySelector('.cview');
+  const stat = cam.querySelector('.cstat'), flash = cam.querySelector('.cflash'), cnt = cam.querySelector('.ccount'), th = cam.querySelector('.cthumb');
+  video.srcObject = stream;
+  try { await video.play(); } catch (e) {}
+  try { const caps = track.getCapabilities ? track.getCapabilities() : {}; if (caps.torch) cam.querySelector('[data-a="torch"]').hidden = false; } catch (e) {}
+
+  let running = true, hist = [], armed = true, lastQ = null, lastShot = 0, shots = 0, torch = false, timer = 0;
+  const det = mk(1, 1);
+  const say = (t) => { if (stat.textContent !== t) stat.textContent = t; };
+  function place(q, stable) {
+    if (!q) { poly.setAttribute('points', ''); poly.removeAttribute('class'); return; }
+    const vw = video.videoWidth, vh = video.videoHeight, cw = view.clientWidth, ch = view.clientHeight;
+    const k = Math.max(cw / vw, ch / vh), ox = (cw - vw * k) / 2, oy = (ch - vh * k) / 2;
+    poly.setAttribute('points', q.map(([x, y]) => `${ox + x * vw * k},${oy + y * vh * k}`).join(' '));
+    poly.setAttribute('class', stable >= 1 ? 'ok full' : 'ok');
+    poly.style.fillOpacity = (0.08 + 0.22 * Math.min(1, stable)).toFixed(2);
+  }
+  function shoot(q) {
+    const vw = video.videoWidth, vh = video.videoHeight; if (!vw) return;
+    const k = Math.min(1, MAX_SRC / Math.max(vw, vh)), c = mk(vw * k, vh * k), g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high'; g.drawImage(video, 0, 0, c.width, c.height);
+    lastShot = performance.now(); armed = false; lastQ = q || null; hist = []; shots++;
+    flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+    try { navigator.vibrate && navigator.vibrate(30); } catch (e) {}
+    const t = mk(90, 90 * c.height / c.width); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+    th.style.backgroundImage = `url(${t.toDataURL('image/jpeg', 0.6)})`;
+    cnt.hidden = false; cnt.textContent = shots;
+    say(`Page ${shots} prise : feuille suivante`);
+    enqueue(() => addCanvas(c, q));
+  }
+  function loop() {
+    if (!running) return;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (vw && video.readyState >= 2) {
+      const k = LIVE / Math.max(vw, vh);
+      det.width = Math.round(vw * k); det.height = Math.round(vh * k);
+      det.getContext('2d').drawImage(video, 0, 0, det.width, det.height);
+      let q = null; try { q = detectQuad(det, LIVE); } catch (e) {}
+      const now = performance.now();
+      if (!q) {
+        hist = []; armed = true; place(null);
+        if (now - lastShot > 1500) say(autoOn ? 'Cadrez la feuille' : 'Cadrez la feuille puis appuyez');
+      } else {
+        if (!armed && lastQ && qdiff(q, lastQ) > 0.12) armed = true;   // une autre feuille est arrivée
+        hist.push({ t: now, q }); hist = hist.filter((h) => now - h.t < 2500);
+        let j = hist.length - 1; while (j > 0 && qdiff(hist[j - 1].q, q) < TOL) j--;
+        const stable = (now - hist[j].t) / STABLE_MS;
+        place(q, autoOn && armed ? stable : 0);
+        if (!armed) say(now - lastShot < 1500 ? `Page ${shots} prise : feuille suivante` : 'Changez de feuille');
+        else if (autoOn) {
+          if (stable >= 1 && now - lastShot > 1500) shoot(q);
+          else say('Ne bougez plus…');
+        } else say('Feuille détectée : appuyez');
+      }
+    }
+    timer = setTimeout(loop, 90);
+  }
+  function close() {
+    running = false; clearTimeout(timer);
+    stream.getTracks().forEach((t) => t.stop());
+    cam.remove(); document.body.style.overflow = '';
+    document.removeEventListener('visibilitychange', vis);
+  }
+  const vis = () => { if (document.hidden) { close(); if (shots) toast(`${shots} page${shots > 1 ? 's' : ''} prise${shots > 1 ? 's' : ''}`); } };
+  document.addEventListener('visibilitychange', vis);
+  track.addEventListener('ended', () => { if (running) { close(); toast('Caméra interrompue'); } });
+  cam.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-a]'); if (!b) return;
+    const a = b.dataset.a;
+    if (a === 'shot') shoot(hist.length ? hist[hist.length - 1].q : null);
+    else if (a === 'auto') {
+      autoOn = !autoOn; b.setAttribute('aria-pressed', autoOn); hist = [];
+      try { localStorage.setItem('docscan.auto', autoOn ? '1' : '0'); } catch (err) {}
+      toast(autoOn ? 'Photo automatique activée' : 'Photo automatique désactivée');
+    }
+    else if (a === 'torch') {
+      torch = !torch;
+      try { await track.applyConstraints({ advanced: [{ torch }] }); b.setAttribute('aria-pressed', torch); } catch (err) { torch = !torch; }
+    }
+    else if (a === 'imp') { close(); $('#inImp').click(); }
+    else if (a === 'close' || a === 'done') {
+      close();
+      if (shots) { toast('Recadrage des pages en cours…'); await chain; toast(`${shots} page${shots > 1 ? 's' : ''} prête${shots > 1 ? 's' : ''}`); }
+      window.scrollTo(0, 0);
+    }
+  });
+  loop();
+}
+
 /* ---------- IndexedDB ---------- */
 let dbp = null;
 function db() {
@@ -585,7 +751,7 @@ function thumbOf(c) { const s = 160 / Math.max(c.width, c.height), t = mk(c.widt
 
 async function generate() {
   if (!window.jspdf) { toast('Librairie PDF non chargée. Rechargez la page.'); return; }
-  const base = cleanName($('#fname').value), n = pages.length, Q = QUALITY[quality], ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
+  const base = cleanName(docName), n = pages.length, Q = QUALITY[quality], ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
   const out = [];
   try {
     if (mode === 'merge') {
@@ -629,7 +795,9 @@ function openGen() {
   const n = pages.length;
   const s = sheet(`
     <h3>Générer le PDF</h3>
-    <p class="sub">${n} page${n > 1 ? 's' : ''} · ${esc(cleanName($('#fname').value))}</p>
+    <p class="sub">${n} page${n > 1 ? 's' : ''}</p>
+    <label class="qlabel" for="gname">Nom du fichier</label>
+    <div class="inrow gname"><input id="gname" autocomplete="off" spellcheck="false" value="${esc(docName)}"><span>.pdf</span></div>
     <button class="opt" role="radio" data-m="merge" aria-checked="${mode === 'merge'}"><span class="oi">${ic('merge')}</span><span><b>Tout fusionner en 1 PDF</b><small>Un seul document de ${n} page${n > 1 ? 's' : ''}</small></span><span class="rd"></span></button>
     <button class="opt" role="radio" data-m="split" aria-checked="${mode === 'split'}"><span class="oi">${ic('split')}</span><span><b>Un PDF par page</b><small>${n} fichier${n > 1 ? 's' : ''} séparé${n > 1 ? 's' : ''}, à partager ou en archive .zip</small></span><span class="rd"></span></button>
     <div class="qlabel">Qualité du PDF</div>
@@ -643,7 +811,7 @@ function openGen() {
     if (o) { mode = o.dataset.m; s.querySelectorAll('.opt').forEach((x) => x.setAttribute('aria-checked', x === o)); return; }
     const a = e.target.closest('[data-a]')?.dataset.a;
     if (a === 'cancel') s.remove();
-    if (a === 'go') { s.remove(); generate(); }
+    if (a === 'go') { docName = cleanName(s.querySelector('#gname').value); s.remove(); generate(); }
   });
 }
 function showResult(files, base, saved) {
@@ -664,7 +832,7 @@ function showResult(files, base, saved) {
     else if (a === 'all') share(files);
     else if (a === 'dl') download(files[0].blob, files[0].name);
     else if (a === 'zip') download(await zipOf(files), `${base}.zip`);
-    else if (a === 'new') { pages = []; renderPages(); $('#fname').value = `Scan_${today()}`; s.remove(); window.scrollTo(0, 0); }
+    else if (a === 'new') { pages = []; renderPages(); docName = stamp(); s.remove(); window.scrollTo(0, 0); }
   });
 }
 
@@ -720,13 +888,12 @@ function setTab(t) {
 }
 $('#tScan').onclick = () => setTab('scan');
 $('#tHist').onclick = () => setTab('hist');
-$('#bCam').onclick = () => $('#inCam').click();
+$('#bCam').onclick = () => openCamera();
+$('#bScan').onclick = () => openCamera();
 $('#bImp').onclick = () => $('#inImp').click();
 $('#bGen').onclick = openGen;
 $('#inCam').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
 $('#inImp').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
-$('#fname').value = `Scan_${today()}`;
-$('#fname').addEventListener('blur', (e) => { e.target.value = cleanName(e.target.value); });
 document.addEventListener('dragover', (e) => e.preventDefault());
 document.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer?.files?.length) { setTab('scan'); addFiles(e.dataTransfer.files); } });
 window.addEventListener('beforeunload', (e) => { if (pages.length) { e.preventDefault(); e.returnValue = ''; } });
@@ -739,5 +906,5 @@ try { navigator.storage?.persist?.(); } catch (e) {}
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
 }
-window.__docscan = { pages: () => pages, addFiles, detectQuad, render, QUALITY, setQuality };
+window.__docscan = { pages: () => pages, addFiles, addCanvas, detectQuad, render, QUALITY, setQuality, openCamera };
 }
