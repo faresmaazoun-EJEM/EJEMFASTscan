@@ -60,8 +60,8 @@ const QUALITY = {
 let quality = 'std';
 try { const v = localStorage.getItem('docscan.quality'); if (QUALITY[v]) quality = v; } catch (e) {}
 const setQuality = (v) => { if (!QUALITY[v]) return; quality = v; try { localStorage.setItem('docscan.quality', v); } catch (e) {} };
-const FILTERS = [['color', 'Couleur'], ['bw', 'Noir & blanc'], ['original', 'Original']];
-const DEF_FILTER = 'color'; // couleur allégée par défaut (choix de Fares)
+const FILTERS = [['natural', 'Naturel'], ['color', 'Couleur vive'], ['bw', 'Noir & blanc'], ['original', 'Original']];
+const DEF_FILTER = 'natural'; // fidèle à la photo, sans dominante jaune, un peu éclaircie (choix de Fares)
 const stamp = () => { const d = new Date(); return `Scan_${today()}_${pad(d.getHours())}${pad(d.getMinutes())}`; };
 let docName = stamp();
 let pages = [];
@@ -81,7 +81,7 @@ function loadImage(file) {
 /* Ajoute une page à partir d'un canevas source ; hint = coins vus en direct par la caméra */
 async function addCanvas(c, hint) {
   if (!pages.length) docName = stamp();
-  const p = { id: uid(), src: c, rot: 0, quad: null, auto: false, filter: DEF_FILTER, prev: '', busy: true };
+  const p = { id: uid(), src: c, rot: 0, quad: null, auto: false, filter: DEF_FILTER, sel: true, prev: '', busy: true };
   pages.push(p); renderPages(); await tick();
   if (!autoCrop(p) && hint) { p.quad = hint; p.auto = true; }
   await refresh(p);
@@ -185,8 +185,26 @@ function background(gray, w, h) {
   }
   return bg;
 }
+/* Naturel : garde l'aspect de la photo, corrige la dominante (papier jaunâtre sous lampe -> blanc neutre),
+   éclaircit légèrement et étire un peu les niveaux. Pas de saturation ajoutée. */
+function naturalFilter(c) {
+  const w = c.width, h = c.height, g = ctx2d(c), id = g.getImageData(0, 0, w, h), d = id.data, n = w * h;
+  const hr = new Uint32Array(256), hg = new Uint32Array(256), hb = new Uint32Array(256), hl = new Uint32Array(256);
+  for (let i = 0; i < n; i++) { const r = d[i * 4], gg = d[i * 4 + 1], b = d[i * 4 + 2]; hr[r]++; hg[gg]++; hb[b]++; hl[(0.299 * r + 0.587 * gg + 0.114 * b) | 0]++; }
+  const pct = (hst, f) => { let acc = 0, v = 0; const lim = n * f; while (v < 255 && (acc += hst[v]) < lim) v++; return v; };
+  // blanc du papier = 90e centile de chaque canal ; on le ramène à un blanc neutre légèrement éclairci
+  const W = 250, pr = Math.max(60, pct(hr, 0.9)), pg = Math.max(60, pct(hg, 0.9)), pb = Math.max(60, pct(hb, 0.9));
+  const gr = Math.min(1.8, W / pr), ggn = Math.min(1.8, W / pg), gb = Math.min(1.8, W / pb);
+  const lo = Math.min(45, pct(hl, 0.01)) * 0.6; // noirs un peu plus francs, sans écraser
+  const sc = 255 / (255 - lo), lut = (gain) => { const t = new Uint8ClampedArray(256); for (let v = 0; v < 256; v++) t[v] = (v * gain - lo) * sc; return t; };
+  const lr = lut(gr), lg = lut(ggn), lb = lut(gb);
+  for (let i = 0; i < n; i++) { const k = i * 4; d[k] = lr[d[k]]; d[k + 1] = lg[d[k + 1]]; d[k + 2] = lb[d[k + 2]]; }
+  g.putImageData(id, 0, 0);
+  return c;
+}
 function applyFilter(c, f) {
   if (f === 'original') return c;
+  if (f === 'natural') return naturalFilter(c);
   const w = c.width, h = c.height, g = ctx2d(c), id = g.getImageData(0, 0, w, h), d = id.data, n = w * h;
   const gray = new Float32Array(n);
   for (let i = 0; i < n; i++) gray[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
@@ -405,18 +423,36 @@ function renderPages() {
   $('#dock').classList.toggle('has', pages.length > 0);
   $('#cScan').hidden = !pages.length; $('#cScan').textContent = pages.length;
   $('#ghead').hidden = !pages.length;
-  $('#ginfo').textContent = `${pages.length} page${pages.length > 1 ? 's' : ''} · touchez une page pour la retoucher`;
+  const ns = pages.filter((p) => p.sel).length, all = ns === pages.length;
+  $('#ginfo').innerHTML = `<span>${ns} page${ns > 1 ? 's' : ''} sélectionnée${ns > 1 ? 's' : ''} sur ${pages.length}</span><button class="linkbtn sm" data-a="all">${all ? 'Tout désélectionner' : 'Tout sélectionner'}</button>`;
+  $('#bGenN').textContent = ns && !all ? ` (${ns})` : '';
   const fl = Object.fromEntries(FILTERS);
   box.innerHTML = pages.map((p, i) => `
-    <button class="tile" data-id="${p.id}" aria-label="Page ${i + 1}">
-      <span class="thumb${p.busy ? ' busy' : ''}">${p.prev ? `<img src="${p.prev}" alt="">` : ''}<span class="num">${i + 1}</span></span>
-      <span class="tcap">${p.quad ? (p.auto ? 'Recadrée auto' : 'Recadrée') : 'Photo entière'} · ${fl[p.filter]}</span>
-    </button>`).join('');
+    <div class="tile${p.sel ? '' : ' off'}" data-id="${p.id}">
+      <button class="thumb${p.busy ? ' busy' : ''}" data-a="open" aria-label="Retoucher la page ${i + 1}">${p.prev ? `<img src="${p.prev}" alt="">` : ''}<span class="num">${i + 1}</span></button>
+      <button class="tsel" data-a="sel" role="checkbox" aria-checked="${p.sel}" aria-label="Inclure la page ${i + 1} dans le PDF">${ic('check')}</button>
+      <span class="tfoot"><span class="tcap">${p.sel ? fl[p.filter] + (p.quad ? '' : ' · entière') : 'Non incluse'}</span><button class="tdel" data-a="del" aria-label="Supprimer la page ${i + 1}">${ic('trash')}</button></span>
+    </div>`).join('');
   if (pageSheet) pageSheet.update();
 }
 $('#pages').addEventListener('click', (e) => {
-  const t = e.target.closest('.tile'); if (!t) return;
-  const p = pages.find((x) => x.id === t.dataset.id); if (p) openPage(p);
+  const b = e.target.closest('[data-a]'), t = e.target.closest('.tile'); if (!b || !t) return;
+  const i = pages.findIndex((x) => x.id === t.dataset.id), p = pages[i]; if (!p) return;
+  const a = b.dataset.a;
+  if (a === 'open') openPage(p);
+  else if (a === 'sel') { p.sel = !p.sel; renderPages(); }
+  else if (a === 'del') {
+    if (!b.classList.contains('armed')) {
+      b.classList.add('armed'); b.innerHTML = `${ic('trash')}Supprimer ?`;
+      setTimeout(() => { if (b.isConnected) { b.classList.remove('armed'); b.innerHTML = ic('trash'); } }, 3000);
+      return;
+    }
+    pages.splice(i, 1); renderPages(); toast('Page supprimée');
+  }
+});
+$('#ginfo').addEventListener('click', (e) => {
+  if (!e.target.closest('[data-a="all"]')) return;
+  const all = pages.every((p) => p.sel); pages.forEach((p) => { p.sel = !all; }); renderPages();
 });
 
 /* Feuille de retouche d'une page : filtre, recadrage, rotation, ordre, suppression */
@@ -772,14 +808,15 @@ function thumbOf(c) { const s = 160 / Math.max(c.width, c.height), t = mk(c.widt
 
 async function generate() {
   if (!window.jspdf) { toast('Librairie PDF non chargée. Rechargez la page.'); return; }
-  const base = cleanName(docName), n = pages.length, Q = QUALITY[quality], ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
+  const list = pages.filter((p) => p.sel);
+  const base = cleanName(docName), n = list.length, Q = QUALITY[quality], ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
   const out = [];
   try {
     if (mode === 'merge') {
       let doc = null, thumb = '';
       for (let i = 0; i < n; i++) {
         ov.set(i + 1, n); await tick();
-        const c = render(pages[i], Q.dim);
+        const c = render(list[i], Q.dim);
         if (!doc) { doc = newDoc(c); thumb = thumbOf(c); }
         addPage(doc, c, i === 0, Q.jq);
       }
@@ -787,7 +824,7 @@ async function generate() {
     } else {
       for (let i = 0; i < n; i++) {
         ov.set(i + 1, n); await tick();
-        const c = render(pages[i], Q.dim), doc = newDoc(c); addPage(doc, c, true, Q.jq);
+        const c = render(list[i], Q.dim), doc = newDoc(c); addPage(doc, c, true, Q.jq);
         out.push({ name: `${base}_p${pad(i + 1)}.pdf`, blob: doc.output('blob'), pages: 1, thumb: thumbOf(c) });
       }
     }
@@ -813,7 +850,8 @@ function sheet(html) {
 function openGen() {
   if (!pages.length) return;
   if (pages.some((p) => p.busy)) { toast('Traitement en cours, patientez une seconde'); return; }
-  const n = pages.length;
+  const n = pages.filter((p) => p.sel).length;
+  if (!n) { toast('Aucune page sélectionnée : cochez au moins une page'); return; }
   const s = sheet(`
     <h3>Générer le PDF</h3>
     <p class="sub">${n} page${n > 1 ? 's' : ''}</p>
