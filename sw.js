@@ -1,5 +1,5 @@
 /* DocScan - Service Worker : précache de l'app + librairies, cache-first hors ligne */
-const CACHE = 'docscan-v1';
+const CACHE = 'docscan-v2';
 const ASSETS = [
   './',
   './index.html',
