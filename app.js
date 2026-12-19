@@ -610,14 +610,14 @@ async function openCamera() {
   const cam = document.createElement('div'); cam.className = 'cam'; cam.setAttribute('role', 'dialog'); cam.setAttribute('aria-label', 'Caméra');
   cam.innerHTML = `
     <div class="ctop">
-      <button class="cb" data-a="close" aria-label="Fermer la caméra">${ic('x')}</button>
+      <button class="cback" data-a="close" aria-label="Retour">${ic('left')}Retour</button>
       <span class="cstat" aria-live="polite">Cadrez la feuille</span>
       <button class="cb" data-a="torch" aria-label="Flash" aria-pressed="false" hidden>${ic('bolt')}</button>
       <button class="cauto" data-a="auto" aria-pressed="${autoOn}">Auto</button>
     </div>
     <div class="cview"><video playsinline muted autoplay></video><svg class="cov"><polygon/></svg><div class="cflash"></div></div>
     <div class="cbar">
-      <button class="cside" data-a="imp" aria-label="Importer depuis la galerie">${ic('img')}</button>
+      <span class="cleft"><button class="cside" data-a="imp" aria-label="Importer depuis la galerie">${ic('img')}</button><button class="cside cundo" data-a="undo" aria-label="Annuler la dernière photo" hidden>${ic('reset')}<small>Annuler</small></button></span>
       <button class="shutter" data-a="shot" aria-label="Prendre la photo"><i></i></button>
       <button class="cdone" data-a="done"><span class="cthumb"></span><span class="cdl">Terminé</span><span class="ccount" hidden>0</span></button>
     </div>`;
@@ -630,6 +630,21 @@ async function openCamera() {
   try { const caps = track.getCapabilities ? track.getCapabilities() : {}; if (caps.torch) cam.querySelector('[data-a="torch"]').hidden = false; } catch (e) {}
 
   let running = true, hist = [], armed = true, lastQ = null, lastShot = 0, shots = 0, torch = false, timer = 0;
+  const taken = []; // photos de cette session caméra : { cancel, p, thumb }
+  const undoBtn = cam.querySelector('[data-a="undo"]'), impBtn = cam.querySelector('[data-a="imp"]');
+  const showCount = () => {
+    cnt.hidden = !shots; cnt.textContent = shots;
+    th.style.backgroundImage = taken.length ? `url(${taken[taken.length - 1].thumb})` : '';
+    undoBtn.hidden = !taken.length; impBtn.hidden = !!taken.length;
+  };
+  function undo() {
+    const sh = taken.pop(); if (!sh) return;
+    sh.cancel = true;
+    if (sh.p) { const i = pages.indexOf(sh.p); if (i >= 0) { pages.splice(i, 1); renderPages(); } }
+    shots--; showCount(); armed = true; lastQ = null; hist = []; lastShot = performance.now();
+    say(shots ? `Photo annulée : ${shots} page${shots > 1 ? 's' : ''}` : 'Photo annulée');
+    try { navigator.vibrate && navigator.vibrate([20, 40, 20]); } catch (e) {}
+  }
   const det = mk(1, 1);
   const say = (t) => { if (stat.textContent !== t) stat.textContent = t; };
   function place(q, stable) {
@@ -648,10 +663,15 @@ async function openCamera() {
     flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
     try { navigator.vibrate && navigator.vibrate(30); } catch (e) {}
     const t = mk(90, 90 * c.height / c.width); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
-    th.style.backgroundImage = `url(${t.toDataURL('image/jpeg', 0.6)})`;
-    cnt.hidden = false; cnt.textContent = shots;
+    const sh = { cancel: false, p: null, thumb: t.toDataURL('image/jpeg', 0.6) };
+    taken.push(sh); showCount();
     say(`Page ${shots} prise : feuille suivante`);
-    enqueue(() => addCanvas(c, q));
+    enqueue(async () => {
+      if (sh.cancel) return;
+      const pr = addCanvas(c, q); sh.p = pages[pages.length - 1];  // la page est ajoutée tout de suite
+      await pr;
+      if (sh.cancel) { const i = pages.indexOf(sh.p); if (i >= 0) { pages.splice(i, 1); renderPages(); } }
+    });
   }
   function loop() {
     if (!running) return;
@@ -703,6 +723,7 @@ async function openCamera() {
       try { await track.applyConstraints({ advanced: [{ torch }] }); b.setAttribute('aria-pressed', torch); } catch (err) { torch = !torch; }
     }
     else if (a === 'imp') { close(); $('#inImp').click(); }
+    else if (a === 'undo') undo();
     else if (a === 'close' || a === 'done') {
       close();
       if (shots) { toast('Recadrage des pages en cours…'); await chain; toast(`${shots} page${shots > 1 ? 's' : ''} prête${shots > 1 ? 's' : ''}`); }
@@ -890,6 +911,7 @@ $('#tScan').onclick = () => setTab('scan');
 $('#tHist').onclick = () => setTab('hist');
 $('#bCam').onclick = () => openCamera();
 $('#bScan').onclick = () => openCamera();
+$('#bImp2').onclick = () => $('#inImp').click();
 $('#bImp').onclick = () => $('#inImp').click();
 $('#bGen').onclick = openGen;
 $('#inCam').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
