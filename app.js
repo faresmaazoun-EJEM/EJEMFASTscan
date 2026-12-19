@@ -624,8 +624,7 @@ function openPdf(blob, name) {
 }
 
 /* ---------- Caméra intégrée façon CamScanner : contour en direct, bouton + Auto, rafale ---------- */
-let autoOn = true;
-try { autoOn = localStorage.getItem('docscan.auto') !== '0'; } catch (e) {}
+const autoOn = false; // mode Auto retiré à la demande de Fares (19/12) : photo uniquement au bouton
 let chain = Promise.resolve();
 const enqueue = (fn) => (chain = chain.then(fn).catch((e) => console.error(e)));
 const LIVE = 300;        // taille de l'image analysée en direct
@@ -649,7 +648,7 @@ async function openCamera() {
       <button class="cback" data-a="close" aria-label="Retour">${ic('left')}Retour</button>
       <span class="cstat" aria-live="polite">Cadrez la feuille</span>
       <button class="cb" data-a="torch" aria-label="Flash" aria-pressed="false" hidden>${ic('bolt')}</button>
-      <button class="cauto" data-a="auto" aria-pressed="${autoOn}">Auto</button>
+      <span class="cpad"></span>
     </div>
     <div class="cview"><video playsinline muted autoplay></video><svg class="cov"><polygon/></svg><div class="cflash"></div></div>
     <div class="cbar">
@@ -749,11 +748,6 @@ async function openCamera() {
     const b = e.target.closest('[data-a]'); if (!b) return;
     const a = b.dataset.a;
     if (a === 'shot') shoot(hist.length ? hist[hist.length - 1].q : null);
-    else if (a === 'auto') {
-      autoOn = !autoOn; b.setAttribute('aria-pressed', autoOn); hist = [];
-      try { localStorage.setItem('docscan.auto', autoOn ? '1' : '0'); } catch (err) {}
-      toast(autoOn ? 'Photo automatique activée' : 'Photo automatique désactivée');
-    }
     else if (a === 'torch') {
       torch = !torch;
       try { await track.applyConstraints({ advanced: [{ torch }] }); b.setAttribute('aria-pressed', torch); } catch (err) { torch = !torch; }
