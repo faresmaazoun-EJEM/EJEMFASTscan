@@ -46,7 +46,15 @@ function toast(msg) {
 /* ---------- Etat ---------- */
 const MAX_SRC = 2400;   // résolution max conservée de la photo source
 const PREV = 900;       // aperçu des cartes
-const OUT = 2000;       // côté long des pages du PDF (≈ 240 dpi en A4)
+/* Qualité du PDF : côté long des pages (px) et qualité JPEG. « Standard » par défaut, choix mémorisé. */
+const QUALITY = {
+  light: { label: 'Légère', dim: 1200, jq: 0.5, hint: '≈ 100 Ko par page : très léger, petits caractères moins nets' },
+  std: { label: 'Standard', dim: 1500, jq: 0.65, hint: '≈ 150 Ko par page : lisible et léger, recommandé' },
+  high: { label: 'Haute', dim: 2200, jq: 0.86, hint: '≈ 300 Ko par page : détails fins, fichier lourd' }
+};
+let quality = 'std';
+try { const v = localStorage.getItem('docscan.quality'); if (QUALITY[v]) quality = v; } catch (e) {}
+const setQuality = (v) => { if (!QUALITY[v]) return; quality = v; try { localStorage.setItem('docscan.quality', v); } catch (e) {} };
 const FILTERS = [['original', 'Original'], ['bw', 'Document N&B'], ['color', 'Couleur améliorée']];
 let pages = [];
 let mode = 'merge';
@@ -65,19 +73,25 @@ function loadImage(file) {
 async function addFiles(list) {
   const files = [...list].filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name));
   if (!files.length) return;
-  let fails = 0;
+  let fails = 0, found = 0;
   for (const f of files) {
     try {
       const img = await loadImage(f);
       const s = Math.min(1, MAX_SRC / Math.max(img.naturalWidth, img.naturalHeight));
       const c = mk(img.naturalWidth * s, img.naturalHeight * s);
       const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(img, 0, 0, c.width, c.height);
-      const p = { id: uid(), src: c, rot: 0, quad: null, filter: 'bw', prev: '', busy: true };
-      pages.push(p); renderPages(); await refresh(p);
+      const p = { id: uid(), src: c, rot: 0, quad: null, auto: false, filter: 'bw', prev: '', busy: true };
+      pages.push(p); renderPages(); await tick();
+      if (autoCrop(p)) found++;
+      await refresh(p);
     } catch (e) { fails++; }
   }
   if (fails) toast(`${fails} image(s) non lisible(s) (format HEIC ? Choisissez JPEG dans l'appareil photo).`);
-  else toast(files.length > 1 ? `${files.length} pages ajoutées` : 'Page ajoutée');
+  else {
+    const ok = files.length;
+    if (ok === 1) toast(found ? 'Page ajoutée et recadrée automatiquement' : 'Page ajoutée : bords non trouvés, touchez Recadrer si besoin');
+    else toast(found === ok ? `${ok} pages ajoutées et recadrées` : `${ok} pages ajoutées, ${found} recadrées automatiquement`);
+  }
 }
 
 /* ---------- Traitement d'image ---------- */
@@ -197,6 +211,167 @@ function applyFilter(c, f) {
   g.putImageData(id, 0, 0);
   return c;
 }
+/* ---------- Détection automatique des bords de la feuille ----------
+   Deux méthodes sur une image réduite (~420 px), la meilleure gagne :
+   A) contours (Sobel) + remplissage depuis le bord de la photo : l'intérieur fermé = la feuille
+   B) seuil d'Otsu : la feuille est plus claire que le fond
+   Puis enveloppe convexe -> quadrilatère d'aire maximale -> contrôles de forme.
+   Renvoie 4 coins normalisés [HG, HD, BD, BG] ou null si rien de fiable. */
+const DET = 420;
+function boxBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h), n = 2 * r + 1;
+  for (let y = 0; y < h; y++) {
+    let acc = 0; const o = y * w;
+    for (let x = -r; x <= r; x++) acc += src[o + Math.min(w - 1, Math.max(0, x))];
+    for (let x = 0; x < w; x++) { tmp[o + x] = acc / n; acc += src[o + Math.min(w - 1, x + r + 1)] - src[o + Math.max(0, x - r)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let acc = 0;
+    for (let y = -r; y <= r; y++) acc += tmp[Math.min(h - 1, Math.max(0, y)) * w + x];
+    for (let y = 0; y < h; y++) { out[y * w + x] = acc / n; acc += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x]; }
+  }
+  return out;
+}
+function dilate(m, w, h, r) {
+  const t = new Uint8Array(w * h), o = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let v = 0; for (let d = -r; d <= r && !v; d++) { const xx = x + d; if (xx >= 0 && xx < w && m[y * w + xx]) v = 1; } t[y * w + x] = v; }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let v = 0; for (let d = -r; d <= r && !v; d++) { const yy = y + d; if (yy >= 0 && yy < h && t[yy * w + x]) v = 1; } o[y * w + x] = v; }
+  return o;
+}
+const erode = (m, w, h, r) => { const inv = m.map((v) => 1 - v), d = dilate(inv, w, h, r); return d.map((v) => 1 - v); };
+/* plus grande composante connexe (4-voisins) d'un masque, renvoyée comme masque */
+function largest(m, w, h) {
+  const lab = new Int32Array(w * h), q = new Int32Array(w * h);
+  let best = 0, bestId = 0, id = 0;
+  for (let s = 0; s < w * h; s++) {
+    if (!m[s] || lab[s]) continue;
+    id++; let qh = 0, qt = 0, n = 0; q[qt++] = s; lab[s] = id;
+    while (qh < qt) {
+      const i = q[qh++], x = i % w; n++;
+      if (x > 0 && m[i - 1] && !lab[i - 1]) { lab[i - 1] = id; q[qt++] = i - 1; }
+      if (x < w - 1 && m[i + 1] && !lab[i + 1]) { lab[i + 1] = id; q[qt++] = i + 1; }
+      if (i >= w && m[i - w] && !lab[i - w]) { lab[i - w] = id; q[qt++] = i - w; }
+      if (i < w * (h - 1) && m[i + w] && !lab[i + w]) { lab[i + w] = id; q[qt++] = i + w; }
+    }
+    if (n > best) { best = n; bestId = id; }
+  }
+  if (!bestId) return null;
+  const o = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) o[i] = lab[i] === bestId ? 1 : 0;
+  return o;
+}
+function hull(pts) { // chaîne monotone d'Andrew
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const p of pts) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  lo.pop(); up.pop(); return lo.concat(up);
+}
+const polyArea = (p) => { let a = 0; for (let i = 0; i < p.length; i++) { const j = (i + 1) % p.length; a += p[i][0] * p[j][1] - p[j][0] * p[i][1]; } return Math.abs(a) / 2; };
+function maxQuad(hp) { // 4 sommets de l'enveloppe donnant l'aire maximale
+  let H = hp;
+  if (H.length > 48) { const step = H.length / 48; H = Array.from({ length: 48 }, (_, i) => hp[Math.floor(i * step)]); }
+  const n = H.length; if (n < 4) return null;
+  let best = 0, bq = null;
+  for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) for (let c = b + 1; c < n; c++) for (let d = c + 1; d < n; d++) {
+    const q = [H[a], H[b], H[c], H[d]], ar = polyArea(q);
+    if (ar > best) { best = ar; bq = q; }
+  }
+  return bq;
+}
+function orderQuad(q) { // HG, HD, BD, BG
+  const cx = q.reduce((s, p) => s + p[0], 0) / 4, cy = q.reduce((s, p) => s + p[1], 0) / 4;
+  const o = q.slice().sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+  let k = 0; for (let i = 1; i < 4; i++) if (o[i][0] + o[i][1] < o[k][0] + o[k][1]) k = i;
+  return [0, 1, 2, 3].map((i) => o[(k + i) % 4]);
+}
+function quadFromMask(m, w, h, hullMax = 1.08) {
+  const pts = []; let fill = 0;
+  for (let y = 0; y < h; y++) {
+    let a = -1, b = -1; const o = y * w;
+    for (let x = 0; x < w; x++) if (m[o + x]) { if (a < 0) a = x; b = x; }
+    if (a >= 0) { pts.push([a, y], [b + 1, y], [a, y + 1], [b + 1, y + 1]); fill += b - a + 1; }
+  }
+  if (pts.length < 8) return null;
+  const hp = hull(pts), q = maxQuad(hp); if (!q) return null;
+  const qa = polyArea(q), ha = polyArea(hp), img = w * h;
+  if (qa < img * 0.08 || qa > img * 0.985) return null;      // trop petit, ou la photo entière
+  if (fill / qa < 0.88 || ha / qa > hullMax) return null;          // la forme n'est pas un quadrilatère
+  const oq = orderQuad(q);
+  for (let i = 0; i < 4; i++) {                                 // angles plausibles (perspective)
+    const p = oq[i], a = oq[(i + 3) % 4], b = oq[(i + 1) % 4];
+    const v1 = [a[0] - p[0], a[1] - p[1]], v2 = [b[0] - p[0], b[1] - p[1]];
+    const cos = (v1[0] * v2[0] + v1[1] * v2[1]) / (Math.hypot(...v1) * Math.hypot(...v2) || 1);
+    if (Math.abs(cos) > 0.6) return null;                       // hors 53°–127°
+  }
+  return { q: oq, score: Math.min(1, fill / qa) - Math.max(0, ha / qa - 1) };
+}
+function detectQuad(c) {
+  const s = Math.min(1, DET / Math.max(c.width, c.height));
+  const sm = mk(c.width * s, c.height * s), g = ctx2d(sm);
+  g.imageSmoothingQuality = 'high'; g.drawImage(c, 0, 0, sm.width, sm.height);
+  const w = sm.width, h = sm.height, n = w * h, d = g.getImageData(0, 0, w, h).data;
+  const gray = new Float32Array(n), sat = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = d[i * 4], gg = d[i * 4 + 1], b = d[i * 4 + 2];
+    gray[i] = 0.299 * r + 0.587 * gg + 0.114 * b;
+    sat[i] = Math.max(r, gg, b) - Math.min(r, gg, b);
+  }
+  const bl = boxBlur(boxBlur(gray, w, h, 1), w, h, 1), sb = boxBlur(sat, w, h, 2);
+  const cands = [];
+  // A) contours fermés
+  try {
+    const mag = new Float32Array(n), hist = new Uint32Array(1024);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const gx = bl[i - w + 1] + 2 * bl[i + 1] + bl[i + w + 1] - bl[i - w - 1] - 2 * bl[i - 1] - bl[i + w - 1];
+      const gy = bl[i + w - 1] + 2 * bl[i + w] + bl[i + w + 1] - bl[i - w - 1] - 2 * bl[i - w] - bl[i - w + 1];
+      const sx = sb[i + 1] - sb[i - 1], sy = sb[i + w] - sb[i - w];
+      mag[i] = Math.hypot(gx, gy) + 2 * Math.hypot(sx, sy);
+      hist[Math.min(1023, mag[i] | 0)]++;
+    }
+    const pct = (f) => { let acc = 0, p = 0; while (p < 1023 && (acc += hist[p]) < n * f) p++; return p; };
+    // plusieurs seuils : un bord peu contrasté (feuille blanche sur table claire) demande un seuil bas
+    for (const [f, mn, dr] of [[0.88, 28, 1]]) {
+    const th = Math.max(mn, pct(f));
+    let edge = new Uint8Array(n); for (let i = 0; i < n; i++) edge[i] = mag[i] > th ? 1 : 0;
+    edge = dilate(edge, w, h, dr);
+    const bgm = new Uint8Array(n), q = new Int32Array(n); let qh = 0, qt = 0;
+    const push = (i) => { if (!edge[i] && !bgm[i]) { bgm[i] = 1; q[qt++] = i; } };
+    for (let x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+    while (qh < qt) { const i = q[qh++], x = i % w; if (x > 0) push(i - 1); if (x < w - 1) push(i + 1); if (i >= w) push(i - w); if (i < n - w) push(i + w); }
+    // tout ce qui n'est pas atteignable depuis le bord = la feuille (texte compris)
+    const inner = new Uint8Array(n); for (let i = 0; i < n; i++) inner[i] = bgm[i] ? 0 : 1;
+    const comp = largest(erode(inner, w, h, 2), w, h);
+    if (comp) { const r = quadFromMask(dilate(comp, w, h, dr), w, h); if (r) { cands.push(r); break; } }
+    }
+  } catch (e) { /* méthode A indisponible */ }
+  // B) feuille claire sur fond plus sombre (Otsu)
+  try {
+    const hist = new Float64Array(256); for (let i = 0; i < n; i++) hist[bl[i] | 0]++;
+    let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+    let wB = 0, sB = 0, best = 0, t = 128;
+    for (let i = 0; i < 256; i++) { wB += hist[i]; if (!wB) continue; const wF = n - wB; if (!wF) break; sB += i * hist[i]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) ** 2; if (v > best) { best = v; t = i; } }
+    let m = new Uint8Array(n); for (let i = 0; i < n; i++) m[i] = bl[i] > t ? 1 : 0;
+    m = dilate(erode(m, w, h, 2), w, h, 2);
+    const comp = largest(m, w, h);
+    if (comp) { const r = quadFromMask(comp, w, h); if (r) { r.score -= 0.01; cands.push(r); } }
+  } catch (e) { /* méthode B indisponible */ }
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.score - a.score);
+  const inset = 0.012; // on rentre très légèrement pour ne pas garder un liseré de fond
+  const cx = cands[0].q.reduce((s2, p) => s2 + p[0], 0) / 4, cy = cands[0].q.reduce((s2, p) => s2 + p[1], 0) / 4;
+  return cands[0].q.map(([x, y]) => {
+    const nx = x / w, ny = y / h, k = 1 - inset * 2;
+    return [Math.min(1, Math.max(0, cx / w + (nx - cx / w) * k)), Math.min(1, Math.max(0, cy / h + (ny - cy / h) * k))];
+  });
+}
+function autoCrop(p) {
+  try { const q = detectQuad(rotated(p.src, p.rot, 900)); p.quad = q; p.auto = !!q; return !!q; }
+  catch (e) { p.quad = null; p.auto = false; return false; }
+}
+
 function render(p, maxDim) {
   let c = rotated(p.src, p.rot, p.quad ? Math.min(MAX_SRC, maxDim * 1.25) : maxDim);
   if (p.quad) c = warp(c, p.quad, maxDim);
@@ -219,7 +394,7 @@ function renderPages() {
     <article class="card pg" data-id="${p.id}">
       <div class="thumb${p.busy ? ' busy' : ''}" data-a="view">${p.prev ? `<img src="${p.prev}" alt="Aperçu page ${i + 1}">` : ''}<span class="num">${i + 1}</span></div>
       <div class="pgbody">
-        <div class="pghead"><b>Page ${i + 1}</b><small>${p.quad ? 'Recadrée' : 'Pleine photo'}${p.rot ? ` · ${p.rot * 90}°` : ''}</small></div>
+        <div class="pghead"><b>Page ${i + 1}</b><small>${p.quad ? (p.auto ? 'Recadrée auto' : 'Recadrée') : 'Pleine photo'}${p.rot ? ` · ${p.rot * 90}°` : ''}</small></div>
         <div class="chips" role="group" aria-label="Filtre">${FILTERS.map(([k, l]) => `<button class="chip" data-a="f" data-f="${k}" aria-pressed="${p.filter === k}">${l}</button>`).join('')}</div>
         <div class="tools">
           <button class="ib crop${p.quad ? ' on' : ''}" data-a="crop" aria-label="Recadrer">${ic('crop')}Recadrer</button>
@@ -264,10 +439,10 @@ function openCrop(p) {
   const ed = document.createElement('div'); ed.className = 'editor';
   ed.innerHTML = `
     <div class="ehead"><div class="wrap"><b>Recadrer la page ${pages.indexOf(p) + 1}</b><button class="ib" data-a="x" aria-label="Annuler">${ic('x')}</button></div></div>
-    <div class="hint">Placez les 4 points sur les coins de la feuille. La page sera redressée.</div>
+    <div class="hint">Ajustez les 4 points sur les coins de la feuille. La page sera redressée.</div>
     <div class="stage"><canvas></canvas><svg class="ov"><path fill="rgba(0,0,0,.55)" fill-rule="evenodd"/><polygon fill="none" stroke="#017E84" stroke-width="2.5"/></svg>${[0, 1, 2, 3].map((k) => `<div class="hd" data-k="${k}" role="slider" aria-label="Coin ${k + 1}"></div>`).join('')}<canvas class="loupe" hidden width="224" height="224"></canvas></div>
     <div class="efoot"><div class="wrap">
-      <button class="btn btn-s" data-a="full">${ic('full')}Pleine page</button>
+      <button class="btn btn-s" data-a="auto">${ic('full')}Détecter</button>
       <button class="btn btn-s" data-a="none">${ic('reset')}Sans recadrage</button>
       <button class="btn btn-p" data-a="ok">${ic('check')}Appliquer</button>
     </div></div>`;
@@ -319,11 +494,17 @@ function openCrop(p) {
   ed.addEventListener('click', (e) => {
     const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
     if (a === 'x') close();
-    else if (a === 'full') { q = [[0, 0], [1, 0], [1, 1], [0, 1]]; draw(); }
-    else if (a === 'none') { p.quad = null; close(); refresh(p); }
+    else if (a === 'auto') {
+      const d = detectQuad(base);
+      if (d) { q = d; draw(); toast('Bords de la feuille détectés'); }
+      else toast('Bords non trouvés : placez les coins à la main');
+    }
+    else if (a === 'none') { p.quad = null; p.auto = false; close(); refresh(p); }
     else if (a === 'ok') {
       const full = q.every((c, i) => Math.abs(c[0] - [0, 1, 1, 0][i]) < 0.005 && Math.abs(c[1] - [0, 0, 1, 1][i]) < 0.005);
-      p.quad = full ? null : q; close(); refresh(p);
+      const same = p.quad && q.every((c, i) => Math.abs(c[0] - p.quad[i][0]) < 1e-6 && Math.abs(c[1] - p.quad[i][1]) < 1e-6);
+      if (!same) p.auto = false;
+      p.quad = full ? null : q; if (!p.quad) p.auto = false; close(); refresh(p);
     }
   });
 }
@@ -393,33 +574,33 @@ function busyOverlay(title) {
   o.querySelector('b').textContent = title; document.body.appendChild(o);
   return { set(i, n) { o.querySelector('.sub').textContent = `Page ${i} sur ${n}`; o.querySelector('i').style.width = `${Math.round(i / n * 100)}%`; }, close() { o.remove(); } };
 }
-function addPage(doc, c, first) {
+function addPage(doc, c, first, jq) {
   const land = c.width > c.height, fw = land ? 297 : 210, fh = land ? 210 : 297;
   if (!first) doc.addPage('a4', land ? 'l' : 'p');
   const s = Math.min(fw / c.width, fh / c.height), w = c.width * s, h = c.height * s;
-  doc.addImage(c.toDataURL('image/jpeg', 0.85), 'JPEG', (fw - w) / 2, (fh - h) / 2, w, h, undefined, 'FAST');
+  doc.addImage(c.toDataURL('image/jpeg', jq), 'JPEG', (fw - w) / 2, (fh - h) / 2, w, h, undefined, 'FAST');
 }
 const newDoc = (c) => new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: c.width > c.height ? 'l' : 'p', compress: true });
 function thumbOf(c) { const s = 160 / Math.max(c.width, c.height), t = mk(c.width * s, c.height * s); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height); return t.toDataURL('image/jpeg', 0.7); }
 
 async function generate() {
   if (!window.jspdf) { toast('Librairie PDF non chargée. Rechargez la page.'); return; }
-  const base = cleanName($('#fname').value), n = pages.length, ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
+  const base = cleanName($('#fname').value), n = pages.length, Q = QUALITY[quality], ov = busyOverlay(mode === 'merge' ? 'Création du PDF…' : 'Création des PDF…');
   const out = [];
   try {
     if (mode === 'merge') {
       let doc = null, thumb = '';
       for (let i = 0; i < n; i++) {
         ov.set(i + 1, n); await tick();
-        const c = render(pages[i], OUT);
+        const c = render(pages[i], Q.dim);
         if (!doc) { doc = newDoc(c); thumb = thumbOf(c); }
-        addPage(doc, c, i === 0);
+        addPage(doc, c, i === 0, Q.jq);
       }
       out.push({ name: `${base}.pdf`, blob: doc.output('blob'), pages: n, thumb });
     } else {
       for (let i = 0; i < n; i++) {
         ov.set(i + 1, n); await tick();
-        const c = render(pages[i], OUT), doc = newDoc(c); addPage(doc, c, true);
+        const c = render(pages[i], Q.dim), doc = newDoc(c); addPage(doc, c, true, Q.jq);
         out.push({ name: `${base}_p${pad(i + 1)}.pdf`, blob: doc.output('blob'), pages: 1, thumb: thumbOf(c) });
       }
     }
@@ -451,8 +632,13 @@ function openGen() {
     <p class="sub">${n} page${n > 1 ? 's' : ''} · ${esc(cleanName($('#fname').value))}</p>
     <button class="opt" role="radio" data-m="merge" aria-checked="${mode === 'merge'}"><span class="oi">${ic('merge')}</span><span><b>Tout fusionner en 1 PDF</b><small>Un seul document de ${n} page${n > 1 ? 's' : ''}</small></span><span class="rd"></span></button>
     <button class="opt" role="radio" data-m="split" aria-checked="${mode === 'split'}"><span class="oi">${ic('split')}</span><span><b>Un PDF par page</b><small>${n} fichier${n > 1 ? 's' : ''} séparé${n > 1 ? 's' : ''}, à partager ou en archive .zip</small></span><span class="rd"></span></button>
+    <div class="qlabel">Qualité du PDF</div>
+    <div class="seg" role="radiogroup" aria-label="Qualité du PDF">${Object.entries(QUALITY).map(([k, v]) => `<button class="sg" role="radio" data-q="${k}" aria-checked="${quality === k}">${v.label}</button>`).join('')}</div>
+    <p class="qhint" id="qhint">${esc(QUALITY[quality].hint)}</p>
     <div class="row2"><button class="btn btn-s" data-a="cancel">Annuler</button><button class="btn btn-p" data-a="go">${ic('file')}Générer</button></div>`);
   s.addEventListener('click', (e) => {
+    const sg = e.target.closest('.sg');
+    if (sg) { setQuality(sg.dataset.q); s.querySelectorAll('.sg').forEach((x) => x.setAttribute('aria-checked', x === sg)); s.querySelector('#qhint').textContent = QUALITY[quality].hint; return; }
     const o = e.target.closest('.opt');
     if (o) { mode = o.dataset.m; s.querySelectorAll('.opt').forEach((x) => x.setAttribute('aria-checked', x === o)); return; }
     const a = e.target.closest('[data-a]')?.dataset.a;
@@ -553,5 +739,5 @@ try { navigator.storage?.persist?.(); } catch (e) {}
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
 }
-window.__docscan = { pages: () => pages, addFiles };
+window.__docscan = { pages: () => pages, addFiles, detectQuad, render, QUALITY, setQuality };
 }

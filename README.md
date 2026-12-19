@@ -1,6 +1,7 @@
 # DocScan : scanner de documents (PWA, sans serveur)
 
-Tout se passe dans le téléphone : photo, recadrage 4 coins, filtres, PDF (jsPDF), ZIP (JSZip),
+Tout se passe dans le téléphone : photo, détection automatique des bords (recadrage corrigeable),
+recadrage 4 coins, filtres, qualité réglable (Légère / Standard par défaut / Haute), PDF (jsPDF), ZIP (JSZip),
 historique (IndexedDB). Aucune donnée n'est envoyée à un serveur.
 
 ## Fichiers
@@ -20,5 +21,5 @@ Une PWA doit être servie en HTTPS pour s'installer et utiliser l'appareil photo
 Alternatives : GitHub Pages, Cloudflare Pages, ou n'importe quel hébergement HTTPS (dossier statique).
 
 ## Mise à jour
-Après modification d'un fichier, changer `CACHE = 'docscan-v1'` en `v2` dans `sw.js`
+Après modification d'un fichier, incrémenter `CACHE = 'docscan-vN'` dans `sw.js`
 pour forcer les téléphones à récupérer la nouvelle version.
