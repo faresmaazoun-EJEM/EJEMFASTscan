@@ -602,12 +602,36 @@ async function download(blob, name) {
   return true;
 }
 const canShareFiles = (files) => { try { return !!(navigator.canShare && navigator.canShare({ files })); } catch (e) { return false; } };
+/* Android : Samsung Internet (et d'autres navigateurs) ne sait pas partager un fichier ;
+   Chrome le sait. On propose alors d'ouvrir DocScan dans Chrome. */
+const UA = navigator.userAgent || '';
+const IS_ANDROID = /Android/i.test(UA);
+const IS_SAMSUNG = /SamsungBrowser/i.test(UA);
+const CHROME_URL = `intent://${location.host}${location.pathname}#Intent;scheme=https;package=com.android.chrome;end`;
+function chromeSheet(items) {
+  const s = sheet(`
+    <h3>Partage impossible dans ce navigateur</h3>
+    <p class="sub">${IS_SAMSUNG ? 'Samsung Internet' : 'Ce navigateur'} ne sait pas envoyer un PDF vers WhatsApp, Gmail… Ouvrez DocScan dans <b>Chrome</b> : le bouton Partager y fonctionne. Ensuite, dans Chrome, menu ⋮ → « Ajouter à l'écran d'accueil » pour remplacer l'ancienne icône.</p>
+    <a class="btn btn-p full" href="${CHROME_URL}">Ouvrir DocScan dans Chrome</a>
+    <div class="row2"><button class="btn btn-s" data-a="dl">${ic('dl')}Télécharger quand même</button><button class="btn btn-s" data-a="x">Fermer</button></div>`);
+  s.addEventListener('click', async (e) => {
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (a === 'x') s.remove();
+    if (a === 'dl') { s.remove(); await saveAll(items); }
+  });
+}
+async function saveAll(items) {
+  if (items.length > 1 && window.JSZip) { await download(await zipOf(items), items[0].name.replace(/_p\d+\.pdf$/, '') + '.zip'); }
+  else for (const f of items) await download(f.blob, f.name);
+  toast(items.length > 1 ? 'Archive .zip téléchargée' : 'PDF téléchargé');
+}
 async function share(items) { // items : [{blob,name}]
   const files = items.map((f) => new File([f.blob], f.name, { type: 'application/pdf' }));
   if (canShareFiles(files)) {
     try { await navigator.share({ files, title: items.length === 1 ? items[0].name : `${items.length} documents PDF` }); return; }
     catch (e) { if (e && e.name === 'AbortError') return; }
   }
+  if (IS_ANDROID) { chromeSheet(items); return; }
   // Repli ordinateur : téléchargement classique
   if (items.length > 1 && window.JSZip) { await download(await zipOf(items), items[0].name.replace(/_p\d+\.pdf$/, '') + '.zip'); }
   else for (const f of items) await download(f.blob, f.name);
@@ -956,6 +980,9 @@ window.addEventListener('online', net); window.addEventListener('offline', net);
 
 renderPages();
 loadHist();
+if (IS_ANDROID && !canShareFiles([new File(['x'], 'test.pdf', { type: 'application/pdf' })])) {
+  const b = $('#chromeBar'); b.hidden = false; b.querySelector('a').href = CHROME_URL;
+}
 try { navigator.storage?.persist?.(); } catch (e) {}
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
