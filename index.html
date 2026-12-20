@@ -126,6 +126,8 @@ main{padding-top:16px;padding-bottom:calc(120px + env(safe-area-inset-bottom,0px
 .tile:focus-visible{outline:2px solid var(--t);outline-offset:2px}
 .tcap{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dock:not(.has){display:none}
+.chromebar{display:flex;flex-direction:column;gap:10px;padding:12px 14px;margin-bottom:14px;border-color:#F5C26B;background:#FFF8EB;font-size:14px}
+a.btn{text-decoration:none}
 .linkbtn{display:block;margin:14px auto 0;border:0;background:none;color:var(--v);font-weight:500;text-decoration:underline;text-underline-offset:3px;padding:8px}
 .cback{display:flex;align-items:center;gap:4px;border:0;background:rgba(255,255,255,.14);color:#fff;border-radius:999px;padding:8px 14px 8px 8px;font-weight:600;min-height:44px}
 .cleft{justify-self:start;display:flex}
@@ -246,6 +248,10 @@ main{padding-top:16px;padding-bottom:calc(120px + env(safe-area-inset-bottom,0px
 </nav>
 
 <main class="wrap">
+  <div class="chromebar card" id="chromeBar" hidden>
+    <span>Le partage des PDF ne marche pas dans ce navigateur. Utilisez DocScan dans <b>Chrome</b>.</span>
+    <a class="btn btn-t" href="#">Ouvrir dans Chrome</a>
+  </div>
   <section id="vScan">
     <div class="empty card" id="empty">
       <div class="art" aria-hidden="true">
