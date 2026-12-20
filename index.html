@@ -145,7 +145,12 @@ a.btn{text-decoration:none}
 .cb{width:44px;height:44px;border-radius:50%;border:0;background:rgba(255,255,255,.14);color:#fff;display:grid;place-items:center}
 .cb[aria-pressed=true]{background:#FACC15;color:#111}
 .cstat{flex:1;text-align:center;font-size:14px;font-weight:500}
-.cpad{width:88px}
+.ctorch{min-width:88px;height:40px;padding:0 12px;border-radius:20px;border:0;background:rgba(255,255,255,.16);color:#fff;font-weight:600;font-size:13px;display:flex;align-items:center;justify-content:center;gap:6px}
+.ctorch svg{width:18px;height:18px}
+.ctorch[aria-pressed=true]{background:#FACC15;color:#111}
+.ctorch.hint{animation:th 1.2s ease-in-out infinite}
+.ctorch:disabled{opacity:.6}
+@keyframes th{50%{background:rgba(250,204,21,.55)}}
 .cview{flex:1;position:relative;overflow:hidden}
 .cview video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .cov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}

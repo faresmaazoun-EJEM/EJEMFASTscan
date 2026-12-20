@@ -659,20 +659,22 @@ const qdiff = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p
 async function openCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('#inCam').click(); return; }
   let stream;
+  const want = (deviceId) => ({ audio: false, video: Object.assign(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } }, { width: { ideal: 3840 }, height: { ideal: 2160 } }) });
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+    const remembered = localStorage.getItem('docscan.torchCam');
+    try { stream = remembered ? await navigator.mediaDevices.getUserMedia(want(remembered)) : null; } catch (e) { localStorage.removeItem('docscan.torchCam'); }
+    if (!stream) stream = await navigator.mediaDevices.getUserMedia(want());
   } catch (e) {
     toast(e && e.name === 'NotAllowedError' ? 'Caméra refusée : autorisez-la dans les réglages. Appareil photo du téléphone ouvert.' : 'Caméra indisponible : appareil photo du téléphone ouvert.');
     $('#inCam').click(); return;
   }
-  const track = stream.getVideoTracks()[0];
+  let track = stream.getVideoTracks()[0];
   const cam = document.createElement('div'); cam.className = 'cam'; cam.setAttribute('role', 'dialog'); cam.setAttribute('aria-label', 'Caméra');
   cam.innerHTML = `
     <div class="ctop">
       <button class="cback" data-a="close" aria-label="Retour">${ic('left')}Retour</button>
       <span class="cstat" aria-live="polite">Cadrez la feuille</span>
-      <button class="cb" data-a="torch" aria-label="Flash" aria-pressed="false" hidden>${ic('bolt')}</button>
-      <span class="cpad"></span>
+      <button class="ctorch" data-a="torch" aria-label="Torche" aria-pressed="false">${ic('bolt')}Torche</button>
     </div>
     <div class="cview"><video playsinline muted autoplay></video><svg class="cov"><polygon/></svg><div class="cflash"></div></div>
     <div class="cbar">
@@ -686,9 +688,43 @@ async function openCamera() {
   const stat = cam.querySelector('.cstat'), flash = cam.querySelector('.cflash'), cnt = cam.querySelector('.ccount'), th = cam.querySelector('.cthumb');
   video.srcObject = stream;
   try { await video.play(); } catch (e) {}
-  try { const caps = track.getCapabilities ? track.getCapabilities() : {}; if (caps.torch) cam.querySelector('[data-a="torch"]').hidden = false; } catch (e) {}
+  const torchBtn = cam.querySelector('[data-a="torch"]');
+  const hasTorch = (t) => { try { return !!(t.getCapabilities && t.getCapabilities().torch); } catch (e) { return false; } };
+  // Sur certains Android la capacité « torche » n'apparaît qu'après quelques instants
+  const waitTorch = async (t) => { for (const ms of [0, 300, 800, 1500]) { if (ms) await new Promise((r) => setTimeout(r, ms)); if (hasTorch(t)) return true; } return false; };
+  async function setTorch(on) {
+    try { await track.applyConstraints({ advanced: [{ torch: on }] }); }
+    catch (e) { await track.applyConstraints({ torch: on }); }
+  }
+  // Téléphones à plusieurs objectifs (Samsung…) : le navigateur choisit parfois un objectif sans torche.
+  async function findTorchCamera() {
+    let devs = [];
+    try { devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput'); } catch (e) { return false; }
+    const cur = track.getSettings ? track.getSettings().deviceId : '';
+    const back = devs.filter((d) => d.deviceId !== cur && !/front|avant|user|face/i.test(d.label));
+    back.sort((a, b) => (/\b0\b/.test(b.label) ? 1 : 0) - (/\b0\b/.test(a.label) ? 1 : 0)); // objectif principal d'abord
+    for (const d of back) {
+      let s2 = null;
+      try {
+        track.stop();
+        s2 = await navigator.mediaDevices.getUserMedia(want(d.deviceId));
+        const t2 = s2.getVideoTracks()[0];
+        if (await waitTorch(t2)) {
+          stream = s2; track = t2; video.srcObject = s2; try { await video.play(); } catch (e) {}
+          track.addEventListener('ended', ended);
+          localStorage.setItem('docscan.torchCam', d.deviceId);
+          return true;
+        }
+        s2.getTracks().forEach((t) => t.stop());
+      } catch (e) { if (s2) s2.getTracks().forEach((t) => t.stop()); }
+    }
+    // aucun objectif avec torche : on revient à la caméra de départ
+    try { stream = await navigator.mediaDevices.getUserMedia(want(cur)); track = stream.getVideoTracks()[0]; video.srcObject = stream; await video.play(); track.addEventListener('ended', ended); } catch (e) {}
+    return false;
+  }
+  let torchOk = null; waitTorch(track).then((ok) => { if (torchOk === null) torchOk = ok; });
 
-  let running = true, hist = [], armed = true, lastQ = null, lastShot = 0, shots = 0, torch = false, timer = 0;
+  let running = true, hist = [], armed = true, lastQ = null, lastShot = 0, shots = 0, torch = false, timer = 0, dark = 0, busy = false;
   const taken = []; // photos de cette session caméra : { cancel, p, thumb }
   const undoBtn = cam.querySelector('[data-a="undo"]'), impBtn = cam.querySelector('[data-a="imp"]');
   const showCount = () => {
@@ -738,12 +774,19 @@ async function openCamera() {
     if (vw && video.readyState >= 2) {
       const k = LIVE / Math.max(vw, vh);
       det.width = Math.round(vw * k); det.height = Math.round(vh * k);
-      det.getContext('2d').drawImage(video, 0, 0, det.width, det.height);
+      const dg = det.getContext('2d'); dg.drawImage(video, 0, 0, det.width, det.height);
+      // luminosité moyenne : si la pièce est trop sombre, on propose la torche
+      if (!torch) {
+        const px = dg.getImageData(0, 0, det.width, det.height).data; let sum = 0, n = 0;
+        for (let i = 0; i < px.length; i += 64) { sum += px[i] * 0.3 + px[i + 1] * 0.59 + px[i + 2] * 0.11; n++; }
+        dark = sum / n < 60 ? Math.min(dark + 1, 30) : 0;
+        torchBtn.classList.toggle('hint', dark >= 10);
+      } else { dark = 0; torchBtn.classList.remove('hint'); }
       let q = null; try { q = detectQuad(det, LIVE); } catch (e) {}
       const now = performance.now();
       if (!q) {
         hist = []; armed = true; place(null);
-        if (now - lastShot > 1500) say(autoOn ? 'Cadrez la feuille' : 'Cadrez la feuille puis appuyez');
+        if (now - lastShot > 1500) say(dark >= 10 ? 'Peu de lumière : allumez la torche' : 'Cadrez la feuille puis appuyez');
       } else {
         if (!armed && lastQ && qdiff(q, lastQ) > 0.12) armed = true;   // une autre feuille est arrivée
         hist.push({ t: now, q }); hist = hist.filter((h) => now - h.t < 2500);
@@ -767,14 +810,23 @@ async function openCamera() {
   }
   const vis = () => { if (document.hidden) { close(); if (shots) toast(`${shots} page${shots > 1 ? 's' : ''} prise${shots > 1 ? 's' : ''}`); } };
   document.addEventListener('visibilitychange', vis);
-  track.addEventListener('ended', () => { if (running) { close(); toast('Caméra interrompue'); } });
+  function ended(ev) { if (running && ev.target === track && !busy) { close(); toast('Caméra interrompue'); } }
+  track.addEventListener('ended', ended);
   cam.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-a]'); if (!b) return;
     const a = b.dataset.a;
     if (a === 'shot') shoot(hist.length ? hist[hist.length - 1].q : null);
     else if (a === 'torch') {
-      torch = !torch;
-      try { await track.applyConstraints({ advanced: [{ torch }] }); b.setAttribute('aria-pressed', torch); } catch (err) { torch = !torch; }
+      if (busy) return;
+      busy = true; b.disabled = true;
+      try {
+        if (torchOk === null) torchOk = await waitTorch(track);
+        if (!torchOk && !torch && IS_ANDROID && !localStorage.getItem('docscan.noTorch')) { say('Recherche de la torche…'); torchOk = await findTorchCamera(); if (!torchOk) localStorage.setItem('docscan.noTorch', '1'); }
+        if (!torchOk) { toast(IS_ANDROID ? 'Torche indisponible sur ce téléphone : rapprochez-vous d\'une lampe' : 'Torche indisponible dans ce navigateur : rapprochez-vous d\'une lampe'); return; }
+        await setTorch(!torch); torch = !torch;
+        b.setAttribute('aria-pressed', torch); b.lastChild.textContent = torch ? 'Allumée' : 'Torche';
+      } catch (err) { toast('La torche n\'a pas répondu'); }
+      finally { busy = false; b.disabled = false; }
     }
     else if (a === 'imp') { close(); $('#inImp').click(); }
     else if (a === 'undo') undo();
